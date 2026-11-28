@@ -9,14 +9,15 @@ tooling.
 
 Verified with `git diff --name-only upstream/main...origin/main`:
 
-| path | why |
-|---|---|
-| `.claude-plugin/plugin.json` | the Claude Code plugin manifest; we rewrite the launcher |
-| `.fork/` | this directory — patch script and these notes |
-| `.github/workflows/sync-upstream.yml` | the daily upstream sync |
-| `CONTRIBUTING.md` | fork build note |
-| `package-lock.json` | drifted from upstream's; see below |
-| `build/**` | committed build output |
+| path                                      | why                                                                               |
+| ----------------------------------------- | --------------------------------------------------------------------------------- |
+| `.claude-plugin/plugin.json`              | the Claude Code plugin manifest; we rewrite the launcher                          |
+| `.fork/`                                  | this directory — patch script and these notes                                     |
+| `.github/workflows/sync-upstream.yml`     | the daily upstream sync                                                           |
+| `.github/workflows/fork-bundle-check.yml` | the fork's own CI gate: runs the bundle check on pull requests and pushes to main |
+| `CONTRIBUTING.md`                         | fork build note                                                                   |
+| `package-lock.json`                       | drifted from upstream's; see below                                                |
+| `build/**`                                | committed build output                                                            |
 
 **`package.json` is byte-identical to upstream.** That single fact is what makes the
 lockfile handling below safe, so re-check it before changing that logic.
@@ -32,7 +33,7 @@ ever built. Taking one side wholesale and regenerating is the only resolution th
 yields a real artifact.
 
 **The failure this fixed.** From at least 2026-08-11 through 2026-08-14 the job
-failed *every day* with:
+failed _every day_ with:
 
 ```
 CONFLICT (content): Merge conflict in package-lock.json
@@ -44,7 +45,7 @@ wrong, and the assertion was load-bearing: everything else was treated as fatal.
 lockfile had drifted from upstream's while `package.json` had not, so the two
 lockfiles conflicted on every upstream release.
 
-Taking upstream's lockfile is correct *because* `package.json` matches upstream — and
+Taking upstream's lockfile is correct _because_ `package.json` matches upstream — and
 `npm ci` in the next step would reject a lockfile that did not agree with it, so a
 wrong resolution fails loudly rather than shipping.
 
@@ -54,7 +55,7 @@ hand-written, and a conflict there is a real decision that should not be guessed
 ### `|| true` on the build/ grep is required, not defensive
 
 The step runs under `set -euo pipefail` **and** `bash -e`. `grep` exits **1** when it
-matches nothing, and matching nothing is the *normal* case for `build/` — it usually
+matches nothing, and matching nothing is the _normal_ case for `build/` — it usually
 does not conflict. Without `|| true` the shell dies at that grep, before resolving
 anything.
 
@@ -74,7 +75,7 @@ and `workflows` is **not** in the vocabulary a workflow's `permissions:` block c
 request. No amount of `contents: write` helps. Only a PAT could, and this job should
 not hold one.
 
-The rejection names a *file*, which makes it read as a merge problem:
+The rejection names a _file_, which makes it read as a merge problem:
 
 ```
 ! [remote rejected] sync/1.7.0 -> sync/1.7.0 (refusing to allow a GitHub App to
@@ -87,7 +88,7 @@ for a package name this fork does not own and must never publish (below). The on
 workflow this fork needs is `sync-upstream.yml` itself.
 
 The `git rm` before the restore is load-bearing: `git checkout BASE -- .github/workflows`
-restores our files but leaves any workflow upstream *added*, which is enough to trigger
+restores our files but leaves any workflow upstream _added_, which is enough to trigger
 the same rejection.
 
 ## `gh` in a fork resolves against the PARENT — always pass `--repo`
@@ -97,7 +98,7 @@ and a bare `gh pr create` / `gh pr list` targets the **parent**. Two bugs came f
 
 - `gh pr create` tried to open the sync PR against ChromeDevTools and failed with
   `GraphQL: Resource not accessible by integration (createPullRequest)`. That message
-  names the *permission* and never the *repo it was denied on*, so it reads as a missing
+  names the _permission_ and never the _repo it was denied on_, so it reads as a missing
   `pull-requests: write` — which the workflow already had. The theory that survived
   longest was the account-level "Allow GitHub Actions to create and approve pull
   requests" toggle; it was disproved by observing that `github-actions[bot]` had opened

@@ -3,6 +3,7 @@
 ## Unreleased (fork)
 
 ### Changed
+- `.fork/check-bundle-content.mjs` restores `build/` and `plugin/build/` to HEAD when it fails, so a failed run leaves no edits behind. A new `fork-bundle-check.yml` workflow runs the check on pull requests and pushes to main, because upstream's workflows are disabled in this fork.
 - CI now proves that the committed `build/` and `plugin/build/src` equal a fresh build. The new step in
   `run-tests.yml` runs `npm run plugin:sync` and `node .fork/check-bundle-content.mjs` on every OS after the
   build. The check compares each tracked file byte for byte, fails on a new non-map file and on an absolute
