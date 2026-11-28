@@ -17,13 +17,20 @@
 //     (a bundle that embedded a dependency resolved above the repo).
 // Source maps are not committed, so they are ignored.
 //
-// Roots and the suffix are defined once, here. Nothing is written by this script.
+// On failure it restores the roots to HEAD: it runs `git checkout` on the tracked files and
+// deletes every new file it reported. That is the only write this script makes, and it runs
+// only after a failed compare. A passing run writes nothing.
+//
+// Roots and the suffix are defined once, here.
 
 import {execFileSync} from 'node:child_process';
-import {existsSync, readFileSync} from 'node:fs';
+import {existsSync, readFileSync, rmSync} from 'node:fs';
 
 const ROOTS = ['build', 'plugin/build'];
 const IGNORED_SUFFIX = '.map';
+// The TypeScript build cache. It holds host-dependent state, the package and the plugin copy
+// both exclude it, and no runtime code reads it. Its bytes are not compared.
+const BUILD_CACHE_SUFFIX = '.tsbuildinfo';
 const MAX_PRINTED = 20;
 const SCANNED_EXT = /\.(c|m)?js$/;
 // An absolute path (Windows drive or POSIX root) that goes through a node_modules folder.
@@ -46,7 +53,9 @@ const failures = [];
 const fail = line => failures.push(line);
 
 // 1. Every tracked file must equal its committed blob, byte for byte.
-const tracked = gitList(['ls-files', '-z', '--', ...ROOTS]);
+const tracked = gitList(['ls-files', '-z', '--', ...ROOTS]).filter(
+  p => !p.endsWith(BUILD_CACHE_SUFFIX),
+);
 for (const p of tracked) {
   if (!existsSync(p)) {
     fail(`MISSING ${p}`);
@@ -109,6 +118,24 @@ for (const p of new Set(tracked)) {
   }
 }
 
+// Put the roots back as HEAD has them: reset the tracked files, delete the new non-map files.
+// Source maps are allowed by this check, so they are left in place.
+function restoreRoots(newFiles) {
+  try {
+    execFileSync('git', ['checkout', '--', ...ROOTS], {stdio: 'ignore'});
+    for (const p of newFiles) {
+      rmSync(p, {force: true});
+    }
+    console.error(
+      `restored ${ROOTS.join(' and ')} to HEAD; removed ${newFiles.size} new file(s)`,
+    );
+  } catch (err) {
+    console.error(
+      `RESTORE FAILED: ${err.message}. Run \`git checkout -- ${ROOTS.join(' ')}\` by hand.`,
+    );
+  }
+}
+
 if (failures.length > 0) {
   console.error(`check-bundle-content: ${failures.length} problem(s)`);
   for (const line of failures.slice(0, MAX_PRINTED)) {
@@ -117,9 +144,10 @@ if (failures.length > 0) {
   if (failures.length > MAX_PRINTED) {
     console.error(`... ${failures.length - MAX_PRINTED} more`);
   }
+  restoreRoots(new Set(created.filter(p => !p.endsWith(IGNORED_SUFFIX))));
   console.error(
-    'The committed build is not a fresh build. Run `npm run bundle` and `npm run plugin:sync`, ' +
-      'then `git diff -- build plugin/build` to see the change.',
+    'The committed build is not a fresh build. To see the change, run `npm run bundle` and ' +
+      '`npm run plugin:sync`, then `git diff -- build plugin/build`.',
   );
   process.exit(1);
 }
