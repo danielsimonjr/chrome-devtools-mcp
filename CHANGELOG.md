@@ -3,6 +3,10 @@
 ## Unreleased (fork)
 
 ### Changed
+- CI now proves that the committed `build/` and `plugin/build/src` equal a fresh build. The new step in
+  `run-tests.yml` runs `npm run plugin:sync` and `node .fork/check-bundle-content.mjs` on every OS after the
+  build. The check compares each tracked file byte for byte, fails on a new non-map file and on an absolute
+  `node_modules` path outside the repo.
 - Launch the server with `--no-usage-statistics`, in both the root and `plugin/` manifests, so this
   fork does not send usage statistics to Google (upstream's default is on). Verified by the server's
   own startup notice: present without the flag, absent with it.

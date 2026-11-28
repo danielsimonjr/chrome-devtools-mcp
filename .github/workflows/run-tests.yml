@@ -52,6 +52,14 @@ jobs:
         env:
           NODE_OPTIONS: '--max_old_space_size=4096'
 
+      # The committed build/ and plugin/build must equal a fresh build byte for byte.
+      # The check is a fork-only script (see .fork/check-bundle-content.mjs).
+      - name: Check the committed bundle equals a fresh build
+        shell: bash
+        run: |
+          npm run plugin:sync
+          node .fork/check-bundle-content.mjs
+
       - name: Set up Node.js
         uses: actions/setup-node@48b55a011bda9f5d6aeb4c2d9c7362e8dae4041e # v6.4.0
         with:
