@@ -28,6 +28,9 @@ import {existsSync, readFileSync, rmSync} from 'node:fs';
 
 const ROOTS = ['build', 'plugin/build'];
 const IGNORED_SUFFIX = '.map';
+// The TypeScript build cache. It holds host-dependent state, the package and the plugin copy
+// both exclude it, and no runtime code reads it. Its bytes are not compared.
+const BUILD_CACHE_SUFFIX = '.tsbuildinfo';
 const MAX_PRINTED = 20;
 const SCANNED_EXT = /\.(c|m)?js$/;
 // An absolute path (Windows drive or POSIX root) that goes through a node_modules folder.
@@ -50,7 +53,9 @@ const failures = [];
 const fail = line => failures.push(line);
 
 // 1. Every tracked file must equal its committed blob, byte for byte.
-const tracked = gitList(['ls-files', '-z', '--', ...ROOTS]);
+const tracked = gitList(['ls-files', '-z', '--', ...ROOTS]).filter(
+  p => !p.endsWith(BUILD_CACHE_SUFFIX),
+);
 for (const p of tracked) {
   if (!existsSync(p)) {
     fail(`MISSING ${p}`);
