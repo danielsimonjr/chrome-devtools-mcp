@@ -1,0 +1,5 @@
+{
+  "_comment": "Read by .fork/resolve-merge.mjs. This file is the only list of paths that a sync merge resolves to the fork's side.",
+  "ours": [".claude-plugin/marketplace.json", ".claude-plugin/plugin.json"],
+  "oursTrees": [".github/workflows"]
+}
