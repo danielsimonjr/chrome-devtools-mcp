@@ -35,12 +35,18 @@ if (!existsSync(BUILD_OUTPUT)) {
 }
 
 // The command is a fixed string, so it needs no escaping. `.cmd` launchers need a shell on Windows.
-const packed = JSON.parse(
-  execSync('npm pack --dry-run --json --ignore-scripts', {
-    encoding: 'utf8',
-    maxBuffer: 1 << 28,
-  }),
-);
+// A lifecycle script can print text to stdout before the JSON. The JSON document is the part
+// that starts at the first line that is only `[`.
+const packOutput = execSync('npm pack --dry-run --json --ignore-scripts', {
+  encoding: 'utf8',
+  maxBuffer: 1 << 28,
+});
+const jsonStart = packOutput.search(/^\[\s*$/m);
+if (jsonStart < 0) {
+  console.error('sync-plugin-dir: `npm pack --json` printed no JSON array.');
+  process.exit(1);
+}
+const packed = JSON.parse(packOutput.slice(jsonStart));
 const shipped = packed[0].files.map(f => f.path);
 
 for (const {from, to} of MAPPINGS) {
