@@ -7,6 +7,22 @@ and release-please rewrites it on every release, so a fork entry there conflicts
 
 ### Changed
 
+- Sync to upstream 1.14.0 (from 1.8.1). The fork version now equals the upstream version.
+- **The plugin is built from upstream's GN release build.** Upstream 1.13.0 removed the rollup
+  bundle, so `npm run bundle` and `npm run plugin:sync` are gone. `npm run sync` and
+  `npm run build:release` write `out/Default/gen/src`. `.fork/sync-plugin-dir.mjs` copies
+  the files that `npm pack` ships into `plugin/build/src` and `plugin/skills`. The script
+  replaces `scripts/sync-plugin-dir.ts`, so `package.json` is identical to upstream again.
+- The repository root `build/` is no longer tracked. The upstream build deletes it.
+- `.fork/apply-patches.mjs` now writes `plugin/.claude-plugin/plugin.json` and the
+  marketplace version, and it keeps `--no-usage-statistics`. The old script dropped the flag.
+- `sync-upstream.yml` merges with `--no-commit` and resolves fork-owned paths from
+  `.fork/sync-policy.json` through `.fork/resolve-merge.mjs`. It runs both generation steps,
+  stages `plugin/` and `.claude-plugin/` without `-f`, and fails when a staged path lies outside them.
+- `fork-bundle-check.yml` runs the GN release build, regenerates `plugin/`, runs the content check
+  and runs the isolated MCP handshake (`.fork/smoke-test.mjs`).
+- The fork notes in `AGENTS.md` move to the top of the file. The fork entries of `CHANGELOG.md`
+  move to this file. Neither can conflict with a release any more.
 - `.fork/check-bundle-content.mjs` restores `build/` and `plugin/build/` to HEAD when it fails, so a failed run leaves no edits behind. A new `fork-bundle-check.yml` workflow runs the check on pull requests and pushes to main, because upstream's workflows are disabled in this fork.
 - CI now proves that the committed `build/` and `plugin/build/src` equal a fresh build. The new step in
   `run-tests.yml` runs `npm run plugin:sync` and `node .fork/check-bundle-content.mjs` on every OS after the

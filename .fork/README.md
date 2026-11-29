@@ -2,80 +2,135 @@
 
 This directory is **not present upstream**, so anything documented here can never
 conflict during a sync. Fork invariants belong here rather than in `CONTRIBUTING.md`
-or `CHANGELOG.md` — both of those are upstream's and are rewritten by their release
-tooling.
+or `CHANGELOG.md`. Release tooling rewrites both of those upstream. The fork changelog
+is `.fork/CHANGELOG.md`.
 
-## What this fork actually changes
+## What this fork changes
 
-Verified with `git diff --name-only upstream/main...origin/main`:
+Verify it with `git diff --name-status <last merged tag> HEAD -- . ':!plugin' ':!.fork'`.
 
-| path                                      | why                                                                               |
-| ----------------------------------------- | --------------------------------------------------------------------------------- |
-| `.claude-plugin/plugin.json`              | the Claude Code plugin manifest; we rewrite the launcher                          |
-| `.fork/`                                  | this directory — patch script and these notes                                     |
-| `.github/workflows/sync-upstream.yml`     | the daily upstream sync                                                           |
-| `.github/workflows/fork-bundle-check.yml` | the fork's own CI gate: runs the bundle check on pull requests and pushes to main |
-| `CONTRIBUTING.md`                         | fork build note                                                                   |
-| `package-lock.json`                       | drifted from upstream's; see below                                                |
-| `build/**`                                | committed build output                                                            |
+| path                                      | why                                                                           |
+| ----------------------------------------- | ----------------------------------------------------------------------------- |
+| `.claude-plugin/plugin.json`              | Claude Code manifest for a `./` install. It launches the bundle with `node`.  |
+| `.claude-plugin/marketplace.json`         | The marketplace entry. Its source is `./plugin`.                              |
+| `plugin/`                                 | The shipped runtime: `.claude-plugin/plugin.json`, `build/src` and `skills/`. |
+| `.fork/`                                  | This directory: scripts, the sync policy, and these notes.                    |
+| `.github/workflows/sync-upstream.yml`     | The upstream sync job.                                                        |
+| `.github/workflows/fork-bundle-check.yml` | The fork's own CI gate.                                                       |
+| other files in `.github/workflows/`       | Upstream workflows, kept as the fork has them. They are disabled in the fork. |
+| `AGENTS.md`                               | Fork notes. They sit at the top, away from the end where upstream appends.    |
+| `CONTRIBUTING.md`, `eslint.config.js`     | One note, and one ignore line for `.fork/`.                                   |
 
-**`package.json` is byte-identical to upstream.** That single fact is what makes the
-lockfile handling below safe, so re-check it before changing that logic.
+`package.json`, `package-lock.json`, `src/version.ts`, `.gitignore` and `CHANGELOG.md`
+are identical to upstream. The fork never edits a file that upstream's release tooling
+rewrites, so a sync never conflicts on one.
 
-## sync-upstream: generated files are taken from upstream, never merged
+## The build and the plugin directory
 
-The merge step resolves conflicts in `plugin.json`, `package-lock.json` and `build/**`
-by taking upstream's copy, then rebuilds everything with `npm ci && npm run bundle`.
+Upstream builds with GN and Ninja. The release build is the one upstream publishes from:
 
-**Why not merge them.** A three-way merge of a generated artifact produces a file
-that neither side's generator would emit — a lockfile or a bundle that nobody has
-ever built. Taking one side wholesale and regenerating is the only resolution that
-yields a real artifact.
-
-**The failure this fixed.** From at least 2026-08-11 through 2026-08-14 the job
-failed _every day_ with:
-
-```
-CONFLICT (content): Merge conflict in package-lock.json
-##[error]unresolved conflicts outside plugin.json
+```sh
+npm run sync            # npm ci, the devtools-frontend submodule, gclient sync
+npm run build:release   # writes out/Default/gen/src
 ```
 
-The step's comment asserted plugin.json was "the only file that can conflict". It was
-wrong, and the assertion was load-bearing: everything else was treated as fatal. Our
-lockfile had drifted from upstream's while `package.json` had not, so the two
-lockfiles conflicted on every upstream release.
+`out/Default/gen/src` is the package runtime. Two scripts turn it into `plugin/`:
 
-Taking upstream's lockfile is correct _because_ `package.json` matches upstream — and
-`npm ci` in the next step would reject a lockfile that did not agree with it, so a
-wrong resolution fails loudly rather than shipping.
+- `node .fork/sync-plugin-dir.mjs` copies the files that `npm pack --dry-run` lists. The
+  file set therefore equals the `files` list of `package.json`, negations included. The
+  script keeps no copy of that list. It writes `plugin/build/src` and `plugin/skills`.
+- `node .fork/apply-patches.mjs` writes the two plugin manifests and the version fields of
+  the marketplace. The version comes from `package.json`. One launcher definition serves both
+  manifests, and it carries `--no-usage-statistics`.
 
-**Conflicts outside that generated set still fail the job.** Those files are
-hand-written, and a conflict there is a real decision that should not be guessed.
+The repository root `build/` directory is not tracked. Every `gn gen` runs
+`scripts/link-devtools-deps.ts`, which deletes the root `build/` and links it to
+`third_party/devtools-frontend/build`. Upstream's `.gitignore` ignores `/build`.
 
-### `|| true` on the build/ grep is required, not defensive
+`plugin/build` is not ignored, so a plain `git add` stages it. **Never use `git add -f`.** A
+forced add once committed a TypeScript build cache (`*.tsbuildinfo`) that `.gitignore`
+excludes.
 
-The step runs under `set -euo pipefail` **and** `bash -e`. `grep` exits **1** when it
-matches nothing, and matching nothing is the _normal_ case for `build/` — it usually
-does not conflict. Without `|| true` the shell dies at that grep, before resolving
-anything.
+## The sync merge: one policy file
 
-The symptom is deceptive: the log shows the merge conflicts and then a bare
-`Process completed with exit code 1`, with **none** of the step's own error text. That
-reads as "the resolution logic did not run". It did not — grep killed the shell first.
-The first attempt at this fix shipped with exactly that bug.
+`sync-upstream.yml` merges the latest upstream release tag into `sync/<version>` with
+`git merge --no-commit --no-ff`. The merge stays open until `.fork/resolve-merge.mjs` ran.
+The script reads `.fork/sync-policy.json`, the only list of fork-owned paths:
 
-## sync-upstream: upstream's workflows are dropped, ours are kept
+- `ours` lists the hand-kept manifests. A conflict takes the fork's copy. The next step
+  regenerates the version and the launcher, so no manual merge of a manifest is ever needed.
+- `oursTrees` lists `.github/workflows`. The whole tree returns to the fork's state, and a
+  workflow that upstream added is removed.
 
-The merge step restores `.github/workflows/` from the pre-merge commit, so the sync
-branch never carries a change to any workflow file.
+A conflict in any other path fails the run and names the path. Those files are hand-written,
+and a conflict there is a decision for a human. The script also fails when no merge is open,
+so a merge that never started cannot pass.
 
-**This is a hard platform limit, not a configuration mistake.** `GITHUB_TOKEN` cannot
-push under `.github/workflows/` — that requires the `workflows` GitHub App permission,
-and `workflows` is **not** in the vocabulary a workflow's `permissions:` block can
-request. No amount of `contents: write` helps. Only a PAT could, and this job should
-not hold one.
+**Why the manifests take the fork's side.** A three-way merge of a generated file yields a
+file that no generator would write. The fork regenerates the manifests from `package.json`, so
+the merge only has to leave valid JSON.
 
-The rejection names a _file_, which makes it read as a merge problem:
+**Why the merge stays open.** `.github/workflows` must return to the fork's state even when git
+merged it without a conflict. That needs the merge uncommitted.
+
+**Residual conflicts.** Three small fork edits live in upstream-owned files: the `AGENTS.md` top
+section, one `CONTRIBUTING.md` paragraph and one `eslint.config.js` line. They conflict only when
+upstream edits the lines next to them. The run then fails and names the file. Resolve it by hand
+and keep the fork lines.
+
+### Run a sync by hand
+
+```sh
+git fetch upstream --tags
+git checkout -b sync/<version> origin/main
+git merge --no-commit --no-ff chrome-devtools-mcp-v<version>
+node .fork/resolve-merge.mjs
+git commit --no-edit
+npm run sync && npm run build:release
+node .fork/sync-plugin-dir.mjs && node .fork/apply-patches.mjs
+node .fork/smoke-test.mjs
+git rm -r -q --cached --ignore-unmatch -- plugin/build plugin/skills
+git add -- plugin .claude-plugin
+```
+
+Then commit. After the commit, `node .fork/check-bundle-content.mjs` proves that the commit equals
+a fresh build. Run it again from a clean build to check reproducibility.
+
+### Why `git rm --cached` comes before `git add`
+
+A command that adds the files that exist cannot stage a deletion on its own. A file that
+upstream removes would stay committed, and the plugin would only grow. Removing the paths from the
+index first makes the index match the files on disk exactly. `--cached` keeps the files in place.
+
+## CI checks
+
+`fork-bundle-check.yml` runs on pull requests and on pushes to `main`. It runs the build, regenerates
+`plugin/`, then runs two checks:
+
+- `.fork/check-bundle-content.mjs` compares `plugin/build`, `plugin/skills` and the three generated
+  manifests with the committed bytes. It fails on a differing file, a missing file, a new file that
+  is not a source map, and an absolute path through a `node_modules` folder outside the repository.
+- `.fork/smoke-test.mjs` copies `plugin/` to a temporary directory with no `node_modules` on any
+  ancestor and starts the server with the command from the manifest. It sends an MCP `initialize`
+  request and waits for a reply. A test inside the repository proves nothing, because node resolves a
+  missing package from the repository's `node_modules`.
+
+The check does **not** run upstream's test suite. The suite tests upstream source that the fork
+does not change, and it needs a Chrome download and the full build. To run it by hand:
+
+```sh
+npx puppeteer browsers install chrome
+npm run test
+```
+
+## Workflows: upstream's are dropped, ours are kept
+
+The merge restores `.github/workflows/` to the fork's state, so a sync branch never carries a
+change to a workflow file.
+
+This is a platform limit. `GITHUB_TOKEN` cannot push under `.github/workflows/`. That needs the
+`workflows` GitHub App permission, and a workflow cannot request it in its `permissions:` block.
+The rejection names a file, so it reads like a merge problem:
 
 ```
 ! [remote rejected] sync/1.7.0 -> sync/1.7.0 (refusing to allow a GitHub App to
@@ -83,50 +138,31 @@ The rejection names a _file_, which makes it read as a merge problem:
   `workflows` permission)
 ```
 
-Dropping them is right on the merits too. Upstream's workflows are release automation
-for a package name this fork does not own and must never publish (below). The only
-workflow this fork needs is `sync-upstream.yml` itself.
+Dropping them is right on the merits too. Upstream's workflows are release automation for a
+package name that this fork does not own and must never publish.
 
-The `git rm` before the restore is load-bearing: `git checkout BASE -- .github/workflows`
-restores our files but leaves any workflow upstream _added_, which is enough to trigger
-the same rejection.
+## `gh` in a fork resolves against the PARENT: always pass `--repo`
 
-## `gh` in a fork resolves against the PARENT — always pass `--repo`
+This is a real GitHub fork, so a bare `gh pr create` or `gh pr list` targets the parent
+repository:
 
-This is a real GitHub fork (`isFork: true`, parent `ChromeDevTools/chrome-devtools-mcp`),
-and a bare `gh pr create` / `gh pr list` targets the **parent**. Two bugs came from it:
+- `gh pr create` fails with `GraphQL: Resource not accessible by integration (createPullRequest)`.
+  The message names a permission and not the repository, so it reads as a missing
+  `pull-requests: write`.
+- `gh pr list --head` lists the parent's pull requests, so it always finds none. The guard
+  "a PR is already open, leave the branch alone" never fires, and the next run deletes a sync
+  branch from under its own open PR.
 
-- `gh pr create` tried to open the sync PR against ChromeDevTools and failed with
-  `GraphQL: Resource not accessible by integration (createPullRequest)`. That message
-  names the _permission_ and never the _repo it was denied on_, so it reads as a missing
-  `pull-requests: write` — which the workflow already had. The theory that survived
-  longest was the account-level "Allow GitHub Actions to create and approve pull
-  requests" toggle; it was disproved by observing that `github-actions[bot]` had opened
-  PRs in other repos of this account the same day.
-- `gh pr list --head` was listing the parent's PRs, so it always returned zero. The
-  "a PR is already open, leave the branch alone" guard therefore never fired, and the
-  next run would have deleted a sync branch out from under its own open PR.
+`gh pr create` also needs an explicit `--base`, because the default base is the parent's.
 
-`gh pr create` also needs an explicit `--base`, because gh's default base is the
-parent's default branch.
+## A failed run leaves a branch behind
 
-## The rebuild commit must `git rm --cached` build/ first
-
-`find build -type f | xargs git add` enumerates files that **exist**, so it can never
-stage a deletion. A file upstream removes stays committed forever and `build/` only
-grows — eventually shipping dead modules, and a renamed entry point would leave the old
-one in place.
-
-Measured on the 1.6.0 → 1.7.0 sync: **858 additions, 267 modifications, 0 deletions.**
-Zero deletions across a whole upstream minor bump is the tell. The only visible symptom
-was `Warning: 35 uncommitted changes` in an unrelated later step.
-
-`git rm -r --cached -- build` before the re-add makes the index match the filtered file
-list exactly. `--cached` leaves the worktree alone, so the `find` immediately after
-picks everything back up.
+A `sync/<version>` branch from a failed run blocks every later run: the new branch starts at
+current `main`, the old remote branch does not, and each push is rejected as non-fast-forward.
+The job replaces a branch that has no open PR.
 
 ## Do not add an npm-publish step
 
-The package name `chrome-devtools-mcp` is **owned upstream** (mathias, orkon). A
-publish from this fork fails auth, and an `E404` on `PUT` reads as "missing package"
-rather than "not yours", which has cost debugging time before.
+The package name `chrome-devtools-mcp` is **owned upstream**. A publish from this fork fails
+authentication, and an `E404` on `PUT` reads as a missing package instead of a package that is not
+yours.
