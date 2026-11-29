@@ -4,189 +4,173 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
-import assert from 'node:assert';
+import assert from 'node:assert/strict';
 import {describe, it} from 'node:test';
 
+import sinon from 'sinon';
+
+import {McpResponse} from '../../src/McpResponse.js';
+import {TimeoutError} from '../../src/third_party/browser.js';
 import {takeSnapshot, waitFor} from '../../src/tools/snapshot.js';
-import {html, withMcpContext} from '../utils.js';
+import {createHandlerMocks, createMockServerConfig} from '../mocks.js';
 
 describe('snapshot', () => {
-  describe('browser_snapshot', () => {
+  describe('take_snapshot', () => {
     it('includes a snapshot', async () => {
-      await withMcpContext(async (response, context) => {
-        await takeSnapshot.handler(
-          {params: {}, page: context.getSelectedMcpPage()},
-          response,
-          context,
-        );
-        assert.ok(response.includeSnapshot);
+      const {page, context, response, args} = createHandlerMocks();
+      await takeSnapshot(args).handler({params: {}, page}, response, context);
+      sinon.assert.calledOnceWithExactly(response.includeSnapshot, {
+        verbose: false,
+        filePath: undefined,
+      });
+    });
+
+    it('includes a snapshot with parameters', async () => {
+      const {page, context, response, args} = createHandlerMocks();
+      await takeSnapshot(args).handler(
+        {params: {verbose: true, filePath: 'custom/path.txt'}, page},
+        response,
+        context,
+      );
+      sinon.assert.calledOnceWithExactly(response.includeSnapshot, {
+        verbose: true,
+        filePath: 'custom/path.txt',
       });
     });
   });
-  describe('browser_wait_for', () => {
-    it('should work', async () => {
-      await withMcpContext(async (response, context) => {
-        const page = context.getSelectedMcpPage().pptrPage;
 
-        await page.setContent(
-          html`<main><span>Hello</span><span> </span><div>World</div></main>`,
-        );
-        await waitFor.handler(
-          {
-            params: {
-              text: ['Hello'],
-            },
-            page: context.getSelectedMcpPage(),
-          },
+  describe('wait_for', () => {
+    it('explains whitespace matching when the wait times out', async () => {
+      const {page, context, response, args} = createHandlerMocks();
+      const error = new TimeoutError('Timed out after waiting 2000ms');
+      page.waitForTextOnPage.rejects(error);
+
+      await assert.rejects(
+        waitFor(args).handler(
+          {params: {text: ['Order confirmed'], timeout: 2000}, page},
           response,
           context,
-        );
-
-        assert.equal(
-          response.responseLines[0],
-          'Element matching one of ["Hello"] found.',
-        );
-        assert.ok(response.includeSnapshot);
-      });
+        ),
+        thrown => {
+          assert.ok(thrown instanceof TimeoutError);
+          assert.strictEqual(thrown.cause, error);
+          assert.strictEqual(
+            thrown.message,
+            `${error.message}. Text matching is case-sensitive. DOM text must ` +
+              'preserve spaces and newlines, whereas snapshot text may ' +
+              'normalize whitespace. Try a shorter distinctive substring.',
+          );
+          return true;
+        },
+      );
+      sinon.assert.notCalled(response.appendResponseLine);
+      sinon.assert.notCalled(response.includeSnapshot);
     });
 
-    it('should work with any-match array', async () => {
-      await withMcpContext(async (response, context) => {
-        const page = context.getSelectedMcpPage().pptrPage;
-
-        await page.setContent(
-          html`<main><span>Status</span><div>Error</div></main>`,
-        );
-        await waitFor.handler(
-          {
-            params: {
-              text: ['Complete', 'Error'],
-            },
-            page: context.getSelectedMcpPage(),
-          },
+    it('keeps timeout advice in the formatted error and structuredContent', async () => {
+      const {page, context, args} = createHandlerMocks();
+      const response = new McpResponse(createMockServerConfig());
+      const error = new TimeoutError('Timed out after waiting 2000ms');
+      page.waitForTextOnPage.rejects(error);
+      await assert.rejects(
+        waitFor(args).handler(
+          {params: {text: ['Order confirmed']}, page},
           response,
           context,
-        );
-
-        assert.equal(
-          response.responseLines[0],
-          'Element matching one of ["Complete","Error"] found.',
-        );
-        assert.ok(response.includeSnapshot);
-      });
+        ),
+        thrown => {
+          assert.ok(thrown instanceof TimeoutError);
+          response.setError(thrown);
+          return true;
+        },
+      );
+      const result = await response.handle(context);
+      const message =
+        `${error.message}. Text matching is case-sensitive. DOM text must ` +
+        'preserve spaces and newlines, whereas snapshot text may ' +
+        'normalize whitespace. Try a shorter distinctive substring.';
+      assert.deepStrictEqual(result.content, [
+        {type: 'text', text: `Error: ${message}`},
+      ]);
+      assert.deepStrictEqual(result.structuredContent, {errorMessage: message});
     });
 
-    it('should work with any-match array when element shows up later', async () => {
-      await withMcpContext(async (response, context) => {
-        const page = context.getSelectedMcpPage().pptrPage;
-
-        const handlePromise = waitFor.handler(
-          {
-            params: {
-              text: ['Complete', 'Error'],
-            },
-            page: context.getSelectedMcpPage(),
-          },
-          response,
-          context,
-        );
-
-        await page.setContent(
-          html`<main
-            ><span>Hello</span><span> </span><div>Complete</div></main
-          >`,
-        );
-
-        await handlePromise;
-
-        assert.equal(
-          response.responseLines[0],
-          'Element matching one of ["Complete","Error"] found.',
-        );
-        assert.ok(response.includeSnapshot);
+    it('preserves newlines and repeated spaces in the wait pattern', async () => {
+      const {page, context, response, args} = createHandlerMocks();
+      const text = ['Order\n    confirmed', 'Multi   spaced    words'];
+      await waitFor(args).handler({params: {text}, page}, response, context);
+      sinon.assert.calledOnceWithExactly(page.waitForTextOnPage, text, {
+        timeout: undefined,
+        visible: undefined,
       });
+      sinon.assert.calledOnceWithExactly(
+        response.appendResponseLine,
+        `Element matching one of ${JSON.stringify(text)} found.`,
+      );
     });
 
-    it('should work with element that show up later', async () => {
-      await withMcpContext(async (response, context) => {
-        const page = context.getSelectedMcpPage().pptrPage;
-
-        const handlePromise = waitFor.handler(
-          {
-            params: {
-              text: ['Hello World'],
-            },
-            page: context.getSelectedMcpPage(),
-          },
+    it('does not add whitespace advice for non-timeout errors', async () => {
+      const {page, context, response, args} = createHandlerMocks();
+      const error = new Error('Target closed');
+      page.waitForTextOnPage.rejects(error);
+      await assert.rejects(
+        waitFor(args).handler(
+          {params: {text: ['Order confirmed']}, page},
           response,
           context,
-        );
-
-        await page.setContent(
-          html`<main><span>Hello</span><span> </span><div>World</div></main>`,
-        );
-
-        await handlePromise;
-
-        assert.equal(
-          response.responseLines[0],
-          'Element matching one of ["Hello World"] found.',
-        );
-        assert.ok(response.includeSnapshot);
-      });
+        ),
+        error,
+      );
+      sinon.assert.notCalled(response.appendResponseLine);
+      sinon.assert.notCalled(response.includeSnapshot);
     });
-    it('should work with aria elements', async () => {
-      await withMcpContext(async (response, context) => {
-        const page = context.getSelectedMcpPage().pptrPage;
-
-        await page.setContent(
-          html`<main><h1>Header</h1><div>Text</div></main>`,
-        );
-
-        await waitFor.handler(
-          {
-            params: {
-              text: ['Header'],
-            },
-            page: context.getSelectedMcpPage(),
-          },
-          response,
-          context,
-        );
-
-        assert.equal(
-          response.responseLines[0],
-          'Element matching one of ["Header"] found.',
-        );
-        assert.ok(response.includeSnapshot);
+    it('waits for text and appends response line', async () => {
+      const {page, context, response, args} = createHandlerMocks();
+      await waitFor(args).handler(
+        {params: {text: ['Hello']}, page},
+        response,
+        context,
+      );
+      sinon.assert.calledOnceWithExactly(page.waitForTextOnPage, ['Hello'], {
+        timeout: undefined,
+        visible: undefined,
       });
+      sinon.assert.calledOnceWithExactly(
+        response.appendResponseLine,
+        'Element matching one of ["Hello"] found.',
+      );
+      sinon.assert.calledOnceWithExactly(response.includeSnapshot);
     });
 
-    it('should work with iframe content', async () => {
-      await withMcpContext(async (response, context) => {
-        const page = context.getSelectedMcpPage().pptrPage;
+    it('waits for text with timeout', async () => {
+      const {page, context, response, args} = createHandlerMocks();
+      await waitFor(args).handler(
+        {params: {text: ['Complete', 'Error'], timeout: 5000}, page},
+        response,
+        context,
+      );
+      sinon.assert.calledOnceWithExactly(
+        page.waitForTextOnPage,
+        ['Complete', 'Error'],
+        {timeout: 5000, visible: undefined},
+      );
+      sinon.assert.calledOnceWithExactly(
+        response.appendResponseLine,
+        'Element matching one of ["Complete","Error"] found.',
+      );
+      sinon.assert.calledOnceWithExactly(response.includeSnapshot);
+    });
 
-        await page.setContent(
-          html`<h1>Top level</h1>
-            <iframe srcdoc="<p>Hello iframe</p>"></iframe>`,
-        );
-
-        await waitFor.handler(
-          {
-            params: {
-              text: ['Hello iframe'],
-            },
-            page: context.getSelectedMcpPage(),
-          },
-          response,
-          context,
-        );
-
-        assert.equal(
-          response.responseLines[0],
-          'Element matching one of ["Hello iframe"] found.',
-        );
-        assert.ok(response.includeSnapshot);
+    it('forwards visible:true to the page matcher', async () => {
+      const {page, context, response, args} = createHandlerMocks();
+      await waitFor(args).handler(
+        {params: {text: ['Saved'], timeout: 2000, visible: true}, page},
+        response,
+        context,
+      );
+      sinon.assert.calledOnceWithExactly(page.waitForTextOnPage, ['Saved'], {
+        timeout: 2000,
+        visible: true,
       });
     });
   });

@@ -8,69 +8,135 @@ import fs from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import {fileURLToPath, pathToFileURL} from 'node:url';
+import {isDeepStrictEqual} from 'node:util';
 
 import {overrideDevToolsGlobals} from './devtools/DevtoolsUtils.js';
-import {HeapSnapshotManager} from './processors/HeapSnapshotManager.js';
 import type {
+  HeapSnapshotManager,
   HeapSnapshotAggregateData,
-  HeapSnapshotClassDiff,
+  HeapSnapshotDiff,
   HeapSnapshotDetailedClassDiff,
   DuplicateStringGroup,
   HeapEdgesQueryOptions,
   HeapQueryOptions,
 } from './processors/HeapSnapshotManager.js';
 import {McpPage} from './McpPage.js';
-import {type UncaughtError} from './collectors/PageCollector.js';
-import {ServiceWorkerConsoleCollector} from './collectors/ServiceWorkerCollector.js';
+import type {UncaughtError} from './collectors/PageCollector.js';
+import {ServiceWorkerCollector} from './collectors/ServiceWorkerCollector.js';
+import {Mutex, type Root} from './third_party/index.js';
 import {
   Locator,
   type Browser,
   type BrowserContext,
+  type Connection,
   type ConsoleMessage,
+  type HTTPRequest,
   type GetPWAStateOptions,
   type InstallPWAOptions,
   type LaunchPWAOptions,
   type Page,
+  type Protocol,
   type PWAState,
-  type ScreenRecorder,
   type Target,
   type UninstallPWAOptions,
   type Extension,
-  type Root,
   type DevTools,
-} from './third_party/index.js';
-import {listPages} from './tools/pages.js';
-import {CLOSE_PAGE_ERROR} from './tools/ToolDefinition.js';
-import type {
-  Context,
-  DevToolsData,
-  SupportedExtensions,
+} from './third_party/browser.js';
+import type {ParsedArguments} from './config/mcp-options.js';
+import type {ReadonlyServerConfig} from './config/ServerConfig.js';
+import {ToolCategory} from './tools/categories.js';
+import {
+  CLOSE_PAGE_ERROR,
+  isCapabilityEnabled,
+  type BrowserlessContext,
+  type CapabilityGate,
+  type Context,
+  type DevToolsData,
+  type SupportedExtensions,
 } from './tools/ToolDefinition.js';
 import type {TraceResult} from './processors/PerformanceTrace.js';
 import type {Logger} from './types.js';
-import type {ExtensionServiceWorker} from './types.js';
-import {getTempFilePath, resolveCanonicalPath} from './utils/files.js';
-interface McpContextOptions {
-  // Whether the DevTools windows are exposed as pages for debugging of DevTools.
-  experimentalDevToolsDebugging: boolean;
-  // Whether all page-like targets are exposed as pages.
-  experimentalIncludeAllPages?: boolean;
-  // Whether CrUX data should be fetched.
-  performanceCrux: boolean;
-  // The allow list of URL patterns to allow loading resources.
-  allowList?: string[];
-  // The block list of URL patterns to block loading resources.
-  blocklist?: string[];
-  // Whether to skip path validation when the client did not negotiate the roots
-  // capability. When false (default), file-writing tools are restricted to the
-  // OS temp directory. When true, the previous permissive behavior is restored.
-  allowUnrestrictedPaths?: boolean;
-  // Whether this context replaces a previous one after a browser reconnect.
-  // Surfaces a one-time note in the next response.
-  reconnected?: boolean;
+import {McpWorker} from './McpWorker.js';
+import {
+  fileUrlToPathWithPosixFallback,
+  getTempFilePath,
+  resolveCanonicalPath,
+} from './utils/files.js';
+import {escapeForLog, redactUrlForLogging} from './utils/logger.js';
+import {
+  fetchWithValidatedRedirects,
+  validateUrlNotBlocked,
+} from './utils/network.js';
+import type {TaskQueue, TaskRunner} from './utils/TaskRunner.js';
+import {isAllowedUrl} from './utils/url.js';
+
+export interface McpContextOptions {
+  config: ReadonlyServerConfig;
   // Custom navigation timeout in milliseconds to override default.
   navigationTimeout?: number;
+  // Shared heap snapshot manager to preserve loaded snapshots across browser reconnects.
+  heapSnapshotManager: HeapSnapshotManager;
+  // Creates the context queue and the page queues.
+  taskRunner: TaskRunner;
+  // Returns the browser to use. Called by ensureBrowser(), so the browser
+  // connection is only established once a tool needs it.
+  getBrowser: () => Promise<Browser>;
 }
+
+interface OptionGate {
+  options: ReadonlyArray<keyof ParsedArguments>;
+}
+
+type FeatureController =
+  | {
+      gate: OptionGate;
+      onChange(context: McpContext): Promise<unknown> | void;
+    }
+  | {
+      gate: CapabilityGate;
+      onDisable(context: McpContext): Promise<void> | void;
+    };
+
+function hasOptionChanged(
+  gate: OptionGate,
+  previousArgs: ParsedArguments,
+  nextArgs: ParsedArguments,
+): boolean {
+  return gate.options.some(
+    option => !isDeepStrictEqual(nextArgs[option], previousArgs[option]),
+  );
+}
+
+const FEATURE_CONTROLLERS: readonly FeatureController[] = [
+  {
+    gate: {options: ['blockedUrlPattern', 'allowedUrlPattern']},
+    onChange: context => context.syncNetworkRestrictions(),
+  },
+  {
+    gate: {options: ['sourceMaps']},
+    onChange: context => context.syncSourceMaps(),
+  },
+  {
+    gate: {options: ['experimentalIncludeAllPages']},
+    onChange: context => context.createPagesSnapshot(),
+  },
+  {
+    gate: {category: ToolCategory.DEBUGGING},
+    onDisable: context => context.releaseScreencasts(),
+  },
+  {
+    gate: {category: ToolCategory.MEMORY, conditions: ['memoryDebugging']},
+    onDisable: context => context.releaseHeapSnapshots(),
+  },
+  {
+    gate: {category: ToolCategory.PERFORMANCE},
+    onDisable: context => context.releasePerformanceTrace(),
+  },
+  {
+    gate: {category: ToolCategory.DEBUGGING, conditions: ['devtoolsComments']},
+    onDisable: context => context.releaseDevToolsComments(),
+  },
+];
 
 // Page ids are handed out from a process-wide counter so they stay unique
 // across all contexts, in particular across browser reconnects. An id issued
@@ -78,43 +144,57 @@ interface McpContextOptions {
 // page of the reconnected browser.
 let nextPageId = 1;
 
-export class McpContext implements Context {
-  browser: Browser;
+export class McpContext implements Context, BrowserlessContext {
   logger: Logger;
+
+  #browser?: Browser;
+  // Initialization of #browser, settles once its browser-dependent state is
+  // ready.
+  #browserReady?: Promise<void>;
+  // Whether a browser connection was established before, so that switching to
+  // a new browser surfaces a reconnect notice.
+  #hasConnected = false;
 
   // Maps LLM-provided isolatedContext name → Puppeteer BrowserContext.
   #isolatedContexts = new Map<string, BrowserContext>();
   // Auto-generated name counter for when no name is provided.
   #nextIsolatedContextId = 1;
 
-  #extensionServiceWorkers: ExtensionServiceWorker[] = [];
+  // Cached McpWorker per target, reused across snapshots (mirrors #mcpPages) so
+  // referential identity holds and workers can carry per-worker state later.
+  #workers = new Map<Target, McpWorker>();
 
-  #mcpPages = new Map<Page, McpPage>();
+  #mcpPages = new Map<Target, McpPage>();
+  /**
+   * Queue for the browser-wide state (page list, selected page, trace
+   * state). Every page queue is a child of it, so a task on it waits for
+   * every page task and blocks later page tasks.
+   */
+  readonly taskQueue: TaskQueue;
+  #taskRunner: TaskRunner;
+  #pageTaskQueues = new Map<number, TaskQueue>();
+  /**
+   * Serializes `createPagesSnapshot()`. Two tasks on different page queues
+   * can call it at the same time.
+   */
+  #pagesSnapshotMutex = new Mutex();
   #selectedPage?: McpPage;
   #selectedPageFallback?: {wasClosed: boolean};
+  #selectedPageFallbackRead = false;
 
-  #serviceWorkerConsoleCollector: ServiceWorkerConsoleCollector;
-
-  #isRunningTrace = false;
-  #screenRecorderData: {recorder: ScreenRecorder; filePath: string} | null =
-    null;
+  #serviceWorkerCollector?: ServiceWorkerCollector;
 
   #reconnectNotice = false;
-  #extensionPages = new WeakMap<Target, Page>();
-
-  #extensionServiceWorkerMap = new WeakMap<Target, string>();
-  #nextExtensionServiceWorkerId = 1;
 
   #traceResults: TraceResult[] = [];
 
   #locatorClass: typeof Locator;
+  #config: ReadonlyServerConfig;
   #options: McpContextOptions;
-  #heapSnapshotManager = new HeapSnapshotManager();
+  #heapSnapshotManager: HeapSnapshotManager;
   #roots: Root[] | undefined = undefined;
-  #allowUnrestrictedPaths: boolean;
 
   private constructor(
-    browser: Browser,
     logger: Logger,
     options: McpContextOptions,
     locatorClass: typeof Locator,
@@ -125,91 +205,271 @@ export class McpContext implements Context {
       },
     });
 
-    this.browser = browser;
     this.logger = logger;
     this.#locatorClass = locatorClass;
+    this.#taskRunner = options.taskRunner;
+    this.taskQueue = options.taskRunner.createQueue();
+    this.#config = options.config;
     this.#options = options;
-    this.#allowUnrestrictedPaths = options.allowUnrestrictedPaths ?? false;
-    this.#reconnectNotice = options.reconnected ?? false;
-
-    this.#serviceWorkerConsoleCollector = new ServiceWorkerConsoleCollector(
-      this.browser,
-    );
+    this.#heapSnapshotManager = options.heapSnapshotManager;
   }
 
-  async #init() {
-    await this.createPagesSnapshot();
-    const workers = await this.createExtensionServiceWorkersSnapshot();
-
-    await this.#serviceWorkerConsoleCollector.init(workers);
-    this.browser.on('targetcreated', this.#onTargetCreated);
-    this.browser.on('targetdestroyed', this.#onTargetDestroyed);
+  /**
+   * The browser of the current connection. Throws if no browser connection was
+   * established yet, see {@link McpContext.ensureBrowser}.
+   */
+  get browser(): Browser {
+    if (!this.#browser) {
+      throw new Error('Not connected to a browser.');
+    }
+    return this.#browser;
   }
 
-  dispose() {
-    this.browser.off('targetcreated', this.#onTargetCreated);
-    this.browser.off('targetdestroyed', this.#onTargetDestroyed);
+  #allMcpPages(): Set<McpPage> {
+    const pages = new Set(this.#mcpPages.values());
+    if (this.#selectedPage) {
+      pages.add(this.#selectedPage);
+    }
+    return pages;
+  }
 
-    this.#serviceWorkerConsoleCollector.dispose();
-    this.#heapSnapshotManager.dispose();
-    for (const mcpPage of this.#mcpPages.values()) {
-      mcpPage.dispose();
+  /**
+   * Synchronizes browser/page state and releases state of capabilities that
+   * transitioned from enabled to disabled after a config reload.
+   */
+  async onConfigChanged(previousArgs: ParsedArguments): Promise<void> {
+    const nextArgs = this.#config.resolved;
+    for (const controller of FEATURE_CONTROLLERS) {
+      if ('onChange' in controller) {
+        if (hasOptionChanged(controller.gate, previousArgs, nextArgs)) {
+          await controller.onChange(this);
+        }
+      } else if (
+        isCapabilityEnabled(controller.gate, previousArgs) &&
+        !isCapabilityEnabled(controller.gate, nextArgs)
+      ) {
+        await controller.onDisable(this);
+      }
+    }
+  }
+
+  /**
+   * Applies updated URL allowlist/blocklist rules to the connected browser and
+   * clears incompatible page network throttling state.
+   */
+  async syncNetworkRestrictions(): Promise<void> {
+    const {blockedUrlPattern, allowedUrlPattern} = this.#config.resolved;
+    if (blockedUrlPattern || allowedUrlPattern) {
+      for (const mcpPage of this.#allMcpPages()) {
+        await mcpPage.clearNetworkConditions();
+      }
+    }
+    if (this.#browser) {
+      await this.#browser.restrictNetwork({
+        blocklist: blockedUrlPattern,
+        allowlist: allowedUrlPattern,
+      });
+    }
+  }
+
+  /**
+   * Synchronizes the DevTools source maps setting across all pages.
+   */
+  syncSourceMaps(): void {
+    for (const mcpPage of this.#allMcpPages()) {
+      mcpPage.syncSourceMaps();
+    }
+  }
+
+  /**
+   * Stops and saves active screencast recordings across all pages when
+   * screencast tools are disabled.
+   */
+  async releaseScreencasts(): Promise<void> {
+    for (const mcpPage of this.#allMcpPages()) {
+      const screenRecorderData = mcpPage.getScreenRecorder();
+      if (!screenRecorderData) {
+        continue;
+      }
+      const {recorder, filePath} = screenRecorderData;
+      mcpPage.setScreenRecorder(null);
+      try {
+        await recorder.stop();
+        this.logger?.(
+          `The screencast recording was stopped and saved to ${filePath} because screencast tools were disabled.`,
+        );
+      } catch (err) {
+        this.logger?.('Failed to stop the screencast recording', err);
+      }
+    }
+  }
+
+  /**
+   * Closes all loaded heap snapshots when memory tools are disabled.
+   */
+  releaseHeapSnapshots(): void {
+    if (this.#heapSnapshotManager.hasSnapshots()) {
+      this.#heapSnapshotManager.dispose();
+      this.logger?.(
+        'Loaded heap snapshots were closed because memory tools were disabled.',
+      );
+    }
+  }
+
+  /**
+   * Discards recorded performance traces and stops any running trace when
+   * performance tools are disabled.
+   */
+  async releasePerformanceTrace(): Promise<void> {
+    this.#traceResults = [];
+    for (const mcpPage of this.#allMcpPages()) {
+      if (!mcpPage.isRunningPerformanceTrace()) {
+        continue;
+      }
+      mcpPage.setIsRunningPerformanceTrace(false);
+      try {
+        await mcpPage.pptrPage.tracing.stop();
+      } catch (err) {
+        this.logger?.('Failed to stop the performance trace', err);
+      }
+      this.logger?.(
+        'The running performance trace was discarded because performance tools were disabled.',
+      );
+    }
+  }
+
+  /**
+   * Disposes DevTools comment bridges across all pages when DevTools comment
+   * tools are disabled.
+   */
+  releaseDevToolsComments(): void {
+    for (const mcpPage of this.#allMcpPages()) {
+      mcpPage.disposeCommentBridge();
+    }
+  }
+
+  /**
+   * Returns the browser, establishing the connection if needed. If the browser
+   * changed since the last call (e.g. after a reconnect), all
+   * browser-dependent state is rebuilt for the new browser.
+   */
+  async ensureBrowser(): Promise<Browser> {
+    const browser = await this.#options.getBrowser();
+    if (browser === this.#browser && this.#browserReady) {
+      // Joins a still pending initialization instead of handing out
+      // half-initialized state.
+      await this.#browserReady;
+      return browser;
+    }
+
+    this.#resetBrowserState();
+    this.#browser = browser;
+    const ready = this.#initBrowserState(browser);
+    this.#browserReady = ready;
+    try {
+      await ready;
+      return browser;
+    } catch (err) {
+      // Leave no half-initialized state behind, the next call starts over. If
+      // a later call already installed another browser, its state is left
+      // intact.
+      if (this.#browserReady === ready) {
+        this.#resetBrowserState();
+      }
+      throw err;
+    }
+  }
+
+  async #initBrowserState(browser: Browser): Promise<void> {
+    const collector = new ServiceWorkerCollector(browser);
+    this.#serviceWorkerCollector = collector;
+    // All listeners are registered synchronously, before the first await. If
+    // this call hangs and is abandoned by the tool-call timeout, a later call
+    // that installs a different browser removes them in #resetBrowserState().
+    browser.on('targetcreated', this.#onTargetCreated);
+    browser.on('targetdestroyed', this.#onTargetDestroyed);
+    await Promise.all([
+      collector.init(this.createWorkersSnapshot()),
+      this.createPagesSnapshot(),
+    ]);
+    // The state now belongs to the browser of a later call, leave it intact.
+    if (this.#browser !== browser) {
+      throw new Error('Browser was replaced while initializing.');
+    }
+
+    if (this.#hasConnected) {
+      this.#reconnectNotice = true;
+    }
+    this.#hasConnected = true;
+  }
+
+  #resetBrowserState(): void {
+    this.#browser?.off('targetcreated', this.#onTargetCreated);
+    this.#browser?.off('targetdestroyed', this.#onTargetDestroyed);
+
+    this.#serviceWorkerCollector?.dispose();
+    for (const mcpPage of this.#allMcpPages()) {
+      this.#disposeMcpPage(mcpPage);
     }
     this.#mcpPages.clear();
+    this.#workers.clear();
     // Isolated contexts are intentionally not closed here.
     // Either the entire browser will be closed or we disconnect
     // without destroying browser state.
     this.#isolatedContexts.clear();
+    this.#nextIsolatedContextId = 1;
+    this.#selectedPage = undefined;
+    this.#selectedPageFallback = undefined;
+    this.#selectedPageFallbackRead = false;
+    this.#traceResults = [];
+    this.#serviceWorkerCollector = undefined;
+    this.#browser = undefined;
+    this.#browserReady = undefined;
   }
 
-  #onTargetCreated = async (target: Target) => {
+  dispose(): void {
+    this.#resetBrowserState();
+  }
+
+  #onTargetCreated = (target: Target): void => {
     try {
-      const page = await target.page();
-      if (!page) {
+      if (!this.#isPageTarget(target)) {
         return;
       }
-      void this.#createMcpPage(page);
+      this.#createMcpPage(target);
     } catch (err) {
       this.logger?.('Error handling targetcreated', err);
     }
   };
 
-  #onTargetDestroyed = (target: Target) => {
+  #onTargetDestroyed = (target: Target): void => {
     try {
-      let foundPage: Page | undefined;
-      for (const page of this.#mcpPages.keys()) {
-        if (page.target() === target) {
-          foundPage = page;
-          break;
-        }
-      }
-      if (!foundPage) {
-        return;
-      }
-      const mcpPage = this.#mcpPages.get(foundPage);
+      const mcpPage = this.#mcpPages.get(target);
       if (mcpPage) {
-        mcpPage.dispose();
-        this.#mcpPages.delete(foundPage);
+        this.#disposeMcpPage(mcpPage);
+        this.#mcpPages.delete(target);
       }
+      this.#workers.delete(target);
     } catch (err) {
       this.logger?.('Error handling targetdestroyed', err);
     }
   };
 
-  static async from(
-    browser: Browser,
+  static create(
     logger: Logger,
     opts: McpContextOptions,
     /* Let tests use unbundled Locator class to avoid overly strict checks within puppeteer that fail when mixing bundled and unbundled class instances */
     locatorClass: typeof Locator = Locator,
-  ) {
-    const context = new McpContext(browser, logger, opts, locatorClass);
-    await context.#init();
-    return context;
+  ): McpContext {
+    return new McpContext(logger, opts, locatorClass);
   }
 
   static resetPageIdsForTesting(): void {
     nextPageId = 1;
+  }
+
+  static resetWorkerIdsForTesting(): void {
+    McpWorker.resetIdsForTesting();
   }
 
   roots(): Root[] {
@@ -246,17 +506,20 @@ export class McpContext implements Context {
     } catch (err) {
       const errMsg = err instanceof Error ? err.message : String(err);
       console.error(
-        `[MCP Context] Error resolving real path for ${filePath}: ${errMsg}`,
+        `[MCP Context] Error resolving real path for ${escapeForLog(filePath)}: ${escapeForLog(errMsg)}`,
       );
       throw new Error(
-        `Access denied: Cannot resolve base path for ${filePath}.`,
+        `Access denied: Cannot resolve base path for ${escapeForLog(filePath)}.`,
       );
     }
 
     // If the client never negotiated roots and the operator has explicitly
     // opted into unrestricted access via --allow-unrestricted-paths, restore
     // the previous permissive behavior and skip validation.
-    if (this.#roots === undefined && this.#allowUnrestrictedPaths) {
+    if (
+      this.#roots === undefined &&
+      this.#config.resolved.allowUnrestrictedPaths
+    ) {
       // Canonical path might not exist yet so we fallback to
       // path.resolve(filePath). Consumers should not follow symlinks.
       return canonicalPath || path.resolve(filePath);
@@ -271,7 +534,9 @@ export class McpContext implements Context {
     const resolvedRoots = await Promise.allSettled(
       roots.map(async root => {
         const rootPathUri = root.uri;
-        const rootPath = path.resolve(fileURLToPath(rootPathUri));
+        const rootPath = path.resolve(
+          fileUrlToPathWithPosixFallback(rootPathUri),
+        );
         return await fs.realpath(rootPath);
       }),
     );
@@ -282,9 +547,14 @@ export class McpContext implements Context {
 
       if (result.status === 'fulfilled') {
         const canonicalRoot = result.value;
+        // A filesystem root such as `/` or `C:\` already ends with the
+        // separator; appending another one would match no path below it.
+        const rootPrefix = canonicalRoot.endsWith(path.sep)
+          ? canonicalRoot
+          : canonicalRoot + path.sep;
         if (
           canonicalPath === canonicalRoot ||
-          canonicalPath.startsWith(canonicalRoot + path.sep)
+          canonicalPath.startsWith(rootPrefix)
         ) {
           allowed = true;
           break;
@@ -294,7 +564,7 @@ export class McpContext implements Context {
         const errMsg =
           rootErr instanceof Error ? rootErr.message : String(rootErr);
         console.warn(
-          `[MCP Context] Could not resolve configured root ${root.uri}: ${errMsg}`,
+          `[MCP Context] Could not resolve configured root ${escapeForLog(root.uri)}: ${escapeForLog(errMsg)}`,
         );
         // Skip this root if it cannot be resolved.
       }
@@ -302,7 +572,7 @@ export class McpContext implements Context {
 
     if (!allowed) {
       throw new Error(
-        `Access denied: path ${filePath} (canonical: ${canonicalPath}) is not within any of the configured workspace roots.`,
+        `Access denied: path ${escapeForLog(filePath)} (canonical: ${escapeForLog(canonicalPath)}) is not within any of the configured workspace roots.`,
       );
     }
 
@@ -333,71 +603,94 @@ export class McpContext implements Context {
         ctx = await this.browser.createBrowserContext();
         this.#isolatedContexts.set(isolatedContextName, ctx);
       }
-      page = await ctx.newPage();
+      page = await ctx.newPage({background});
     } else {
       page = await this.browser.newPage({background});
     }
-    const mcpPage = await this.#createMcpPage(page);
-    await this.createPagesSnapshot();
+    const mcpPage = this.#createMcpPage(page.target());
+    await mcpPage.init({emulateFocus: true});
     this.selectPage(mcpPage);
+    await this.createPagesSnapshot();
     return mcpPage;
   }
   async closePage(pageId: number): Promise<void> {
+    const page = this.getPageById(pageId);
     if (this.#mcpPages.size === 1) {
       throw new Error(CLOSE_PAGE_ERROR);
     }
-    const page = this.getPageById(pageId);
-    if (page) {
-      page.dispose();
-      this.#mcpPages.delete(page.pptrPage);
+    this.#mcpPages.delete(page.target);
+    await page.close();
+  }
+
+  async installPWA(options: InstallPWAOptions): Promise<string> {
+    try {
+      return await this.browser.installPWA(options);
+    } catch (error) {
+      if (
+        error instanceof Error &&
+        error.message.includes("Couldn't fetch install info")
+      ) {
+        return await this.browser.installPWA(options);
+      }
+      throw error;
     }
-    await page.pptrPage.close({runBeforeUnload: false});
-  }
-
-  get #hasNetworkBlockOrAllowlist(): boolean {
-    return !!(this.#options.allowList || this.#options.blocklist);
-  }
-
-  installPWA(options: InstallPWAOptions): Promise<string> {
-    return this.browser.installPWA(options);
   }
 
   uninstallPWA(options: UninstallPWAOptions): Promise<void> {
     return this.browser.uninstallPWA(options);
   }
 
-  launchPWA(options: LaunchPWAOptions): Promise<Page> {
-    return this.browser.launchPWA(options);
+  async launchPWA(options: LaunchPWAOptions): Promise<Page> {
+    const page = await this.browser.launchPWA(options);
+    if (!page.url() || page.url() === 'about:blank') {
+      await page
+        .waitForNavigation({
+          timeout: this.#options.navigationTimeout ?? 10_000,
+        })
+        .catch(() => {
+          // Ignore timeout if navigation already completed or failed.
+        });
+    }
+    return page;
   }
 
   getPWAState(options: GetPWAStateOptions): Promise<PWAState> {
     return this.browser.getPWAState(options);
   }
 
-  setIsRunningPerformanceTrace(x: boolean): void {
-    this.#isRunningTrace = x;
-  }
-
   isRunningPerformanceTrace(): boolean {
-    return this.#isRunningTrace;
-  }
-
-  getScreenRecorder(): {recorder: ScreenRecorder; filePath: string} | null {
-    return this.#screenRecorderData;
-  }
-
-  setScreenRecorder(
-    data: {recorder: ScreenRecorder; filePath: string} | null,
-  ): void {
-    this.#screenRecorderData = data;
+    for (const mcpPage of this.#allMcpPages()) {
+      if (mcpPage.isRunningPerformanceTrace()) {
+        return true;
+      }
+    }
+    return false;
   }
 
   isCruxEnabled(): boolean {
-    return this.#options.performanceCrux;
+    return this.#config.resolved.performanceCrux;
   }
 
   getPages(): McpPage[] {
     return Array.from(this.#mcpPages.values());
+  }
+
+  /**
+   * Fetches current target info for all targets from the browser, keyed by
+   * target id. Unlike Puppeteer's cached target info, this reflects title
+   * changes, which Chrome does not report via `Target.targetInfoChanged`.
+   * Returns an empty map if the browser cannot be queried.
+   */
+  async getTargetInfos(): Promise<Map<string, Protocol.Target.TargetInfo>> {
+    try {
+      // @ts-expect-error use existing browser connection (internal Puppeteer API).
+      const connection: Connection = this.browser._connection;
+      const {targetInfos} = await connection.send('Target.getTargets');
+      return new Map(targetInfos.map(info => [info.targetId, info]));
+    } catch (err) {
+      this.logger?.('Failed to fetch target infos', err);
+      return new Map();
+    }
   }
 
   getSelectedMcpPage(): McpPage {
@@ -405,9 +698,9 @@ export class McpContext implements Context {
     if (!page) {
       throw new Error('No page selected');
     }
-    if (page.pptrPage.isClosed()) {
+    if (page.isClosed()) {
       throw new Error(
-        `The selected page has been closed. Call ${listPages().name} to see open pages.`,
+        'The selected page has been closed. Call list_pages to see open pages.',
       );
     }
     return page;
@@ -422,8 +715,8 @@ export class McpContext implements Context {
         return undefined;
       }
     }
-    if (targetPage?.pptrPage?.isClosed() === false) {
-      return targetPage.pptrPage.url();
+    if (targetPage && !targetPage.isClosed()) {
+      return targetPage.url();
     }
     return undefined;
   }
@@ -433,7 +726,7 @@ export class McpContext implements Context {
     if (!targetPage) {
       return undefined;
     }
-    let timeoutId: ReturnType<typeof setTimeout>;
+    let timeoutId: ReturnType<typeof setTimeout> | undefined;
     const timeoutPromise = new Promise<undefined>(resolve => {
       timeoutId = setTimeout(() => resolve(undefined), 500);
     });
@@ -443,14 +736,14 @@ export class McpContext implements Context {
     } catch {
       return undefined;
     } finally {
-      clearTimeout(timeoutId!);
+      clearTimeout(timeoutId);
     }
   }
 
   /**
-   * Returns true once if this context was created by reconnecting after the
-   * previous browser connection was lost, so the next response can surface a
-   * note. Cleared on first call.
+   * Returns true once after the browser connection was re-established with a
+   * new browser, so the next response can surface a note. Cleared on first
+   * call.
    */
   consumeReconnectNotice(): boolean {
     const notice = this.#reconnectNotice;
@@ -458,12 +751,41 @@ export class McpContext implements Context {
     return notice;
   }
 
+  #findPageById(pageId: number): McpPage | undefined {
+    return this.#mcpPages.values().find(mcpPage => mcpPage.id === pageId);
+  }
+
   getPageById(pageId: number): McpPage {
-    const page = this.#mcpPages.values().find(mcpPage => mcpPage.id === pageId);
+    const page = this.#findPageById(pageId);
     if (!page) {
       throw new Error('No page found');
     }
     return page;
+  }
+
+  /**
+   * The queue for tasks on page `pageId`, a child of {@link taskQueue}.
+   * Returns {@link taskQueue} when no page has this id, for example before
+   * the browser connects. No queue is stored for such an id.
+   */
+  pageTaskQueue(pageId: number): TaskQueue {
+    let queue = this.#pageTaskQueues.get(pageId);
+    if (!queue) {
+      if (!this.#findPageById(pageId)) {
+        return this.taskQueue;
+      }
+      queue = this.#taskRunner.createQueue(this.taskQueue);
+      this.#pageTaskQueues.set(pageId, queue);
+    }
+    return queue;
+  }
+
+  #disposeMcpPage(mcpPage: McpPage): void {
+    mcpPage.dispose();
+    this.#pageTaskQueues
+      .get(mcpPage.id)
+      ?.dispose(new Error(`Page ${mcpPage.id} is closed.`));
+    this.#pageTaskQueues.delete(mcpPage.id);
   }
 
   isPageSelected(page: McpPage): boolean {
@@ -471,6 +793,19 @@ export class McpContext implements Context {
   }
 
   selectPage(newPage: McpPage): void {
+    this.#selectedPageFallback = undefined;
+    this.#selectedPageFallbackRead = false;
+    this.#selectPage(newPage);
+  }
+
+  #selectPage(newPage: McpPage): void {
+    if (
+      this.#selectedPage &&
+      this.#selectedPage !== newPage &&
+      !this.#mcpPages.has(this.#selectedPage.target)
+    ) {
+      this.#disposeMcpPage(this.#selectedPage);
+    }
     this.#selectedPage = newPage;
     newPage.updateTimeouts();
   }
@@ -478,52 +813,89 @@ export class McpContext implements Context {
   /**
    * Returns details about the last page snapshot automatically replacing the
    * selection because the selected page disappeared from the page list, or
-   * `undefined` if the snapshot left the selection intact. Recomputed on every
-   * createPagesSnapshot() call.
+   * `undefined` if the snapshot left the selection intact. Cleared on the next
+   * createPagesSnapshot() call after it has been read, or when selectPage() is
+   * called explicitly.
    */
   getSelectedPageFallback(): {wasClosed: boolean} | undefined {
+    this.#selectedPageFallbackRead = true;
     return this.#selectedPageFallback;
   }
 
   /**
-   * Creates a snapshot of the extension service workers.
+   * Creates a snapshot of the tracked workers. Today this is limited to
+   * extension service workers; the McpWorker abstraction lets dedicated and
+   * shared workers join the same snapshot later without changing consumers.
    */
-  async createExtensionServiceWorkersSnapshot(): Promise<
-    ExtensionServiceWorker[]
-  > {
-    const allTargets = this.browser.targets();
-
-    const serviceWorkers = allTargets.filter(target => {
+  createWorkersSnapshot(): McpWorker[] {
+    const serviceWorkers = this.browser.targets().filter(target => {
       return (
         target.type() === 'service_worker' &&
         target.url().includes('chrome-extension://')
       );
     });
 
-    for (const serviceWorker of serviceWorkers) {
-      if (!this.#extensionServiceWorkerMap.has(serviceWorker)) {
-        this.#extensionServiceWorkerMap.set(
-          serviceWorker,
-          'sw-' + this.#nextExtensionServiceWorkerId++,
-        );
+    // Reuse the existing McpWorker for a target; only mint one (and an id) for
+    // targets seen for the first time.
+    for (const target of serviceWorkers) {
+      if (!this.#workers.has(target)) {
+        this.#workers.set(target, McpWorker.create('service_worker', target));
       }
     }
 
-    this.#extensionServiceWorkers = serviceWorkers.map(serviceWorker => {
-      return {
-        target: serviceWorker,
-        id: this.#extensionServiceWorkerMap.get(serviceWorker)!,
-        url: serviceWorker.url(),
-      };
-    });
+    // Prune workers whose target is gone (mirrors #mcpPages pruning).
+    const currentTargets = new Set(serviceWorkers);
+    for (const target of this.#workers.keys()) {
+      if (!currentTargets.has(target)) {
+        this.#workers.delete(target);
+      }
+    }
 
-    return this.#extensionServiceWorkers;
+    return Array.from(this.#workers.values());
+  }
+
+  #getServiceWorkerExtensionId(serviceWorkerId: string): string {
+    const worker = this.getWorkerById(serviceWorkerId);
+    if (worker?.type !== 'service_worker') {
+      throw new Error(
+        `Service worker ${serviceWorkerId} not found. Call list_pages to get the current sw-N IDs.`,
+      );
+    }
+    return new URL(worker.url).hostname;
   }
 
   getServiceWorkerConsoleData(
-    extensionId: string,
+    serviceWorkerId: string,
   ): Array<ConsoleMessage | UncaughtError> {
-    return this.#serviceWorkerConsoleCollector.getData(extensionId);
+    const extensionId = this.#getServiceWorkerExtensionId(serviceWorkerId);
+    return this.#serviceWorkerCollector?.console.getData(extensionId) ?? [];
+  }
+
+  getServiceWorkerConsoleMessageById(
+    serviceWorkerId: string,
+    msgid: number,
+  ): ConsoleMessage | UncaughtError {
+    const extensionId = this.#getServiceWorkerExtensionId(serviceWorkerId);
+    if (!this.#serviceWorkerCollector) {
+      throw new Error('Service worker console data is not available.');
+    }
+    return this.#serviceWorkerCollector.console.getById(extensionId, msgid);
+  }
+
+  getServiceWorkerNetworkData(serviceWorkerId: string): HTTPRequest[] {
+    const extensionId = this.#getServiceWorkerExtensionId(serviceWorkerId);
+    return this.#serviceWorkerCollector?.network.getData(extensionId) ?? [];
+  }
+
+  getServiceWorkerNetworkRequestById(
+    serviceWorkerId: string,
+    reqid: number,
+  ): HTTPRequest {
+    const extensionId = this.#getServiceWorkerExtensionId(serviceWorkerId);
+    if (!this.#serviceWorkerCollector) {
+      throw new Error('Service worker network data is not available.');
+    }
+    return this.#serviceWorkerCollector.network.getById(extensionId, reqid);
   }
 
   #getBrowserContextToNameMap(): Map<BrowserContext, string> {
@@ -546,106 +918,137 @@ export class McpContext implements Context {
     return contextToName;
   }
 
-  async #createMcpPage(page: Page): Promise<McpPage> {
-    let mcpPage = this.#mcpPages.get(page);
+  #createMcpPage(target: Target): McpPage {
+    let mcpPage =
+      this.#mcpPages.get(target) ??
+      (this.#selectedPage?.target === target ? this.#selectedPage : undefined);
     if (!mcpPage) {
-      mcpPage = new McpPage(page, nextPageId++, {
+      mcpPage = new McpPage(target, nextPageId++, {
+        config: this.#config,
         locatorClass: this.#locatorClass,
-        hasNetworkBlockOrAllowlist: this.#hasNetworkBlockOrAllowlist,
         isolatedContextName: this.#getBrowserContextToNameMap().get(
-          page.browserContext(),
+          target.browserContext(),
         ),
         navigationTimeout: this.#options.navigationTimeout,
       });
-      this.#mcpPages.set(page, mcpPage);
-      await mcpPage.init();
     }
+    this.#mcpPages.set(target, mcpPage);
     return mcpPage;
   }
 
-  async createPagesSnapshot(): Promise<Page[]> {
-    const allPages = await this.#fetchBrowserPages();
+  async createPagesSnapshot(): Promise<McpPage[]> {
+    if (!this.#browser) {
+      return [];
+    }
+    using guard = await this.#pagesSnapshotMutex.acquire();
+    const allTargets = this.#fetchPageTargets();
 
-    await Promise.allSettled(allPages.map(page => this.#createMcpPage(page)));
+    for (const target of allTargets) {
+      this.#createMcpPage(target);
+    }
 
-    // Prune orphaned #mcpPages entries (pages that no longer exist).
-    const currentPages = new Set(allPages);
-    for (const [page, mcpPage] of this.#mcpPages) {
-      if (!currentPages.has(page)) {
-        mcpPage.dispose();
-        this.#mcpPages.delete(page);
+    // Prune orphaned #mcpPages entries (targets that no longer exist).
+    const currentTargets = new Set(allTargets);
+    for (const [target, mcpPage] of this.#mcpPages) {
+      if (!currentTargets.has(target)) {
+        if (mcpPage !== this.#selectedPage || mcpPage.isClosed()) {
+          this.#disposeMcpPage(mcpPage);
+        }
+        this.#mcpPages.delete(target);
       }
     }
 
     const pages = Array.from(this.#mcpPages.values());
 
-    // Only fall back when the selected page is actually gone. Gating on
-    // `isClosed()` instead of `pages` membership avoids silently swapping a
-    // live page that is momentarily missing from the snapshot.
-    this.#selectedPageFallback = undefined;
+    // Only fall back when the selected page is actually gone or no longer
+    // counts as a page, e.g. a background page after
+    // experimentalIncludeAllPages was turned off. Gating on `isClosed()`
+    // instead of `pages` membership avoids silently swapping a live page that
+    // is momentarily missing from the snapshot.
+    if (this.#selectedPageFallbackRead) {
+      this.#selectedPageFallback = undefined;
+      this.#selectedPageFallbackRead = false;
+    }
     if (
-      (!this.#selectedPage || this.#selectedPage.pptrPage.isClosed()) &&
-      pages[0]
+      !this.#selectedPage ||
+      this.#selectedPage.isClosed() ||
+      !this.#isPageTarget(this.#selectedPage.target)
     ) {
-      // Record the automatic change so the response can surface it. Skipped on
-      // first connect, when there was no prior selection to replace.
-      if (this.#selectedPage) {
-        this.#selectedPageFallback = {
-          wasClosed: this.#selectedPage.pptrPage.isClosed(),
-        };
+      if (pages[0]) {
+        // Record the automatic change so the response can surface it. Skipped on
+        // first connect, when there was no prior selection to replace.
+        if (this.#selectedPage) {
+          this.#selectedPageFallback = {
+            wasClosed: this.#selectedPage.isClosed(),
+          };
+        }
+        this.#selectPage(pages[0]);
+      } else if (this.#selectedPage) {
+        const wasClosed = Boolean(this.#selectedPage.isClosed());
+        if (!wasClosed) {
+          this.#disposeMcpPage(this.#selectedPage);
+        }
+        this.#selectedPage = undefined;
+        this.#selectedPageFallback = {wasClosed};
       }
-      this.selectPage(pages[0]);
     }
 
-    return pages.map(p => p.pptrPage);
+    if (this.#selectedPage && !this.#selectedPage.isClosed()) {
+      // Automatic page snapshots must preserve real focus on untouched tabs.
+      await this.#selectedPage.init({emulateFocus: false});
+    }
+
+    return pages;
   }
 
-  async #fetchBrowserPages(): Promise<Page[]> {
-    const allPages = (
-      await this.browser.pages(this.#options.experimentalIncludeAllPages)
-    ).filter(page => {
-      return (
-        this.#options.experimentalDevToolsDebugging ||
-        !page.url().startsWith('devtools://')
-      );
-    });
-
-    const allTargets = this.browser.targets();
-    const extensionTargets = allTargets.filter(target => {
-      return (
-        target.url().startsWith('chrome-extension://') &&
-        target.type() === 'page'
-      );
-    });
-
-    await Promise.allSettled(
-      extensionTargets.map(async target => {
-        try {
-          let page = await target.page();
-          if (!page) {
-            page = await target.asPage();
-          }
-          this.#extensionPages.set(target, page);
-          if (page && !allPages.includes(page)) {
-            allPages.push(page);
-          }
-        } catch (e) {
-          this.logger?.('Failed to get page for extension target', e);
-        }
-      }),
-    );
-
-    return allPages;
+  #isPageTarget(target: Target): boolean {
+    const existingMcpPage =
+      this.#mcpPages.get(target) ??
+      (this.#selectedPage?.target === target ? this.#selectedPage : undefined);
+    const url = existingMcpPage ? existingMcpPage.url() : target.url();
+    if (
+      !this.#config.resolved.experimentalDevtools &&
+      url.startsWith('devtools://')
+    ) {
+      return false;
+    }
+    if (
+      !isAllowedUrl(url, {
+        categoryExtensions: this.#config.resolved.categoryExtensions,
+      })
+    ) {
+      return false;
+    }
+    const type = target.type();
+    if (type === 'page') {
+      return true;
+    }
+    if (
+      this.#config.resolved.experimentalIncludeAllPages &&
+      (type === 'background_page' || type === 'webview')
+    ) {
+      return true;
+    }
+    if (
+      this.#config.resolved.experimentalDevtools &&
+      type === 'other' &&
+      url.startsWith('devtools://')
+    ) {
+      return true;
+    }
+    return false;
   }
 
-  getExtensionServiceWorkers(): ExtensionServiceWorker[] {
-    return this.#extensionServiceWorkers;
+  #fetchPageTargets(): Target[] {
+    return this.browser.targets().filter(target => this.#isPageTarget(target));
   }
 
-  getExtensionServiceWorkerId(
-    extensionServiceWorker: ExtensionServiceWorker,
-  ): string | undefined {
-    return this.#extensionServiceWorkerMap.get(extensionServiceWorker.target);
+  getWorkers(): McpWorker[] {
+    return Array.from(this.#workers.values());
+  }
+
+  getWorkerById(id: string): McpWorker | undefined {
+    return this.#workers.values().find(worker => worker.id === id);
   }
 
   async #writeFile(
@@ -671,7 +1074,9 @@ export class McpContext implements Context {
         mode: 0o600,
       });
     } catch (err) {
-      throw new Error(`Could not write ${filepath}`, {cause: err});
+      throw new Error(`Could not write ${escapeForLog(filepath)}`, {
+        cause: err,
+      });
     }
   }
 
@@ -827,12 +1232,14 @@ export class McpContext implements Context {
     return await this.#heapSnapshotManager.getObjectInfo(filePath, nodeId);
   }
 
-  async closeHeapSnapshot(filePath: string): Promise<boolean> {
-    return this.#heapSnapshotManager.disposeSnapshot(filePath);
+  async analyzeHeapSnapshotContexts(
+    filePath: string,
+  ): Promise<DevTools.HeapSnapshotModel.HeapSnapshotModel.ContextAnalysisResult> {
+    return await this.#heapSnapshotManager.analyzeContexts(filePath);
   }
 
-  hasHeapSnapshots(): boolean {
-    return this.#heapSnapshotManager.hasSnapshots();
+  async closeHeapSnapshot(filePath: string): Promise<boolean> {
+    return await this.#heapSnapshotManager.disposeSnapshot(filePath);
   }
 
   async getHeapSnapshotRetainingPaths(
@@ -858,46 +1265,28 @@ export class McpContext implements Context {
     return await this.#heapSnapshotManager.getDominatorsOf(filePath, nodeId);
   }
 
-  #validateUrlNotBlocked(url: URL): void {
-    if (!this.#options.blocklist) {
-      return;
+  async #loadNetworkResource(url: URL): Promise<string> {
+    const response = await fetchWithValidatedRedirects(url, {
+      policy: this.#config.resolved,
+    });
+    if (!response.ok) {
+      throw new Error(
+        'Failed to load resource: ' +
+          redactUrlForLogging(response.url || url.href),
+      );
     }
-    for (const block of this.#options.blocklist) {
-      const pattern = new URLPattern(block);
-      if (pattern.test(url)) {
-        throw new Error(`Blocked by blocklist: ${url}`);
-      }
-    }
-  }
-
-  #validateUrlAllowed(url: URL): void {
-    if (!this.#options.allowList) {
-      return;
-    }
-    for (const allow of this.#options.allowList) {
-      const pattern = new URLPattern(allow);
-      if (pattern.test(url)) {
-        return;
-      }
-    }
-    throw new Error(`Not allowed by allowlist: ${url}`);
+    return await response.text();
   }
 
   async loadResource(path: string): Promise<string> {
     const url = new URL(path);
 
-    this.#validateUrlNotBlocked(url);
+    validateUrlNotBlocked(url, this.#config.resolved.blockedUrlPattern);
 
     switch (url.protocol) {
       case 'https:':
       case 'http:': {
-        this.#validateUrlAllowed(url);
-
-        const response = await fetch(url);
-        if (!response.ok) {
-          throw new Error(`Failed to load resource: ${url}`);
-        }
-        return response.text();
+        return await this.#loadNetworkResource(url);
       }
 
       case 'file:': {
@@ -921,7 +1310,7 @@ export class McpContext implements Context {
   async getHeapSnapshotClassDiffs(
     baseFilePath: string,
     currentFilePath: string,
-  ): Promise<HeapSnapshotClassDiff[]> {
+  ): Promise<HeapSnapshotDiff> {
     return await this.#heapSnapshotManager.getClassDiffs(
       baseFilePath,
       currentFilePath,

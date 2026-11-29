@@ -9,6 +9,10 @@
       {
         "name": "include_snapshot",
         "argType": "boolean"
+      },
+      {
+        "name": "page_id",
+        "argType": "number"
       }
     ]
   },
@@ -30,6 +34,10 @@
       {
         "name": "include_snapshot",
         "argType": "boolean"
+      },
+      {
+        "name": "page_id",
+        "argType": "number"
       }
     ]
   },
@@ -56,6 +64,10 @@
       {
         "name": "include_snapshot",
         "argType": "boolean"
+      },
+      {
+        "name": "page_id",
+        "argType": "number"
       }
     ]
   },
@@ -89,6 +101,22 @@
       {
         "name": "extra_http_headers_length",
         "argType": "number"
+      },
+      {
+        "name": "page_id",
+        "argType": "number"
+      },
+      {
+        "name": "forced_colors",
+        "argType": "string"
+      },
+      {
+        "name": "prefers_contrast",
+        "argType": "string"
+      },
+      {
+        "name": "prefers_reduced_motion",
+        "argType": "string"
       }
     ]
   },
@@ -127,6 +155,14 @@
       {
         "name": "page_id",
         "argType": "number"
+      },
+      {
+        "name": "source_path_length",
+        "argType": "number"
+      },
+      {
+        "name": "format",
+        "argType": "string"
       }
     ]
   },
@@ -154,6 +190,10 @@
       {
         "name": "include_snapshot",
         "argType": "boolean"
+      },
+      {
+        "name": "page_id",
+        "argType": "number"
       }
     ]
   },
@@ -167,12 +207,21 @@
       {
         "name": "include_snapshot",
         "argType": "boolean"
+      },
+      {
+        "name": "page_id",
+        "argType": "number"
       }
     ]
   },
   {
     "name": "get_console_message",
-    "args": []
+    "args": [
+      {
+        "name": "page_id",
+        "argType": "number"
+      }
+    ]
   },
   {
     "name": "get_network_request",
@@ -184,6 +233,10 @@
       {
         "name": "response_file_path_length",
         "argType": "number"
+      },
+      {
+        "name": "page_id",
+        "argType": "number"
       }
     ]
   },
@@ -192,8 +245,7 @@
     "args": [
       {
         "name": "page_id",
-        "argType": "number",
-        "isDeprecated": true
+        "argType": "number"
       }
     ]
   },
@@ -207,6 +259,10 @@
       {
         "name": "prompt_text_length",
         "argType": "number"
+      },
+      {
+        "name": "page_id",
+        "argType": "number"
       }
     ]
   },
@@ -216,6 +272,10 @@
       {
         "name": "include_snapshot",
         "argType": "boolean"
+      },
+      {
+        "name": "page_id",
+        "argType": "number"
       }
     ]
   },
@@ -242,6 +302,10 @@
       {
         "name": "output_dir_path_length",
         "argType": "number"
+      },
+      {
+        "name": "page_id",
+        "argType": "number"
       }
     ]
   },
@@ -266,11 +330,16 @@
       },
       {
         "name": "service_worker_id_length",
-        "argType": "number"
+        "argType": "number",
+        "isDeprecated": true
       },
       {
         "name": "include_stack_traces",
         "argType": "boolean"
+      },
+      {
+        "name": "page_id",
+        "argType": "number"
       }
     ]
   },
@@ -301,6 +370,10 @@
       {
         "name": "include_preserved_requests",
         "argType": "boolean"
+      },
+      {
+        "name": "page_id",
+        "argType": "number"
       }
     ]
   },
@@ -343,6 +416,10 @@
       {
         "name": "timeout",
         "argType": "number"
+      },
+      {
+        "name": "page_id",
+        "argType": "number"
       }
     ]
   },
@@ -377,6 +454,10 @@
       {
         "name": "insight_name_length",
         "argType": "number"
+      },
+      {
+        "name": "page_id",
+        "argType": "number"
       }
     ]
   },
@@ -394,6 +475,14 @@
       {
         "name": "file_path_length",
         "argType": "number"
+      },
+      {
+        "name": "page_id",
+        "argType": "number"
+      },
+      {
+        "name": "ignore_cache",
+        "argType": "boolean"
       }
     ]
   },
@@ -402,6 +491,10 @@
     "args": [
       {
         "name": "file_path_length",
+        "argType": "number"
+      },
+      {
+        "name": "page_id",
         "argType": "number"
       }
     ]
@@ -416,6 +509,10 @@
       {
         "name": "include_snapshot",
         "argType": "boolean"
+      },
+      {
+        "name": "page_id",
+        "argType": "number"
       }
     ]
   },
@@ -438,6 +535,10 @@
       {
         "name": "height",
         "argType": "number"
+      },
+      {
+        "name": "page_id",
+        "argType": "number"
       }
     ]
   },
@@ -452,16 +553,30 @@
       {
         "name": "file_path_length",
         "argType": "number"
+      },
+      {
+        "name": "page_id",
+        "argType": "number"
       }
     ]
   },
   {
     "name": "screencast_stop",
-    "args": []
+    "args": [
+      {
+        "name": "page_id",
+        "argType": "number"
+      }
+    ]
   },
   {
     "name": "screenshot",
-    "args": []
+    "args": [
+      {
+        "name": "file_path_length",
+        "argType": "number"
+      }
+    ]
   },
   {
     "name": "select_page",
@@ -504,6 +619,14 @@
       {
         "name": "file_path_length",
         "argType": "number"
+      },
+      {
+        "name": "page_id",
+        "argType": "number"
+      },
+      {
+        "name": "omit_background",
+        "argType": "boolean"
       }
     ]
   },
@@ -516,6 +639,10 @@
       },
       {
         "name": "file_path_length",
+        "argType": "number"
+      },
+      {
+        "name": "page_id",
         "argType": "number"
       }
     ]
@@ -538,6 +665,10 @@
       },
       {
         "name": "submit_key_length",
+        "argType": "number"
+      },
+      {
+        "name": "page_id",
         "argType": "number"
       }
     ]
@@ -566,6 +697,10 @@
       {
         "name": "file_paths_count",
         "argType": "number"
+      },
+      {
+        "name": "page_id",
+        "argType": "number"
       }
     ]
   },
@@ -579,12 +714,25 @@
       {
         "name": "timeout",
         "argType": "number"
+      },
+      {
+        "name": "page_id",
+        "argType": "number"
+      },
+      {
+        "name": "visible",
+        "argType": "boolean"
       }
     ]
   },
   {
     "name": "list_webmcp_tools",
-    "args": []
+    "args": [
+      {
+        "name": "page_id",
+        "argType": "number"
+      }
+    ]
   },
   {
     "name": "execute_webmcp_tool",
@@ -595,6 +743,10 @@
       },
       {
         "name": "input_length",
+        "argType": "number"
+      },
+      {
+        "name": "page_id",
         "argType": "number"
       }
     ]
@@ -655,12 +807,21 @@
       {
         "name": "params_length",
         "argType": "number"
+      },
+      {
+        "name": "page_id",
+        "argType": "number"
       }
     ]
   },
   {
     "name": "list3p_developer_tools",
-    "args": []
+    "args": [
+      {
+        "name": "page_id",
+        "argType": "number"
+      }
+    ]
   },
   {
     "name": "get_node_retainers",
@@ -710,6 +871,10 @@
       {
         "name": "object_id",
         "argType": "number"
+      },
+      {
+        "name": "max_name_length",
+        "argType": "number"
       }
     ]
   },
@@ -735,6 +900,10 @@
       {
         "name": "object_id",
         "argType": "number"
+      },
+      {
+        "name": "max_name_length",
+        "argType": "number"
       }
     ]
   },
@@ -756,6 +925,10 @@
       {
         "name": "page_size",
         "argType": "number"
+      },
+      {
+        "name": "max_name_length",
+        "argType": "number"
       }
     ]
   },
@@ -765,6 +938,10 @@
       {
         "name": "file_path_length",
         "argType": "number"
+      },
+      {
+        "name": "max_name_length",
+        "argType": "number"
       }
     ]
   },
@@ -773,6 +950,10 @@
     "args": [
       {
         "name": "file_path_length",
+        "argType": "number"
+      },
+      {
+        "name": "page_id",
         "argType": "number"
       }
     ]
@@ -807,6 +988,10 @@
       },
       {
         "name": "max_siblings",
+        "argType": "number"
+      },
+      {
+        "name": "max_name_length",
         "argType": "number"
       }
     ]
@@ -846,6 +1031,10 @@
       {
         "name": "retained_size_length",
         "argType": "number"
+      },
+      {
+        "name": "max_name_length",
+        "argType": "number"
       }
     ]
   },
@@ -858,6 +1047,10 @@
       },
       {
         "name": "node_id",
+        "argType": "number"
+      },
+      {
+        "name": "max_name_length",
         "argType": "number"
       }
     ]
@@ -908,6 +1101,18 @@
       {
         "name": "class_index",
         "argType": "number"
+      },
+      {
+        "name": "max_name_length",
+        "argType": "number"
+      },
+      {
+        "name": "page_idx",
+        "argType": "number"
+      },
+      {
+        "name": "page_size",
+        "argType": "number"
       }
     ]
   },
@@ -925,6 +1130,10 @@
       {
         "name": "page_size",
         "argType": "number"
+      },
+      {
+        "name": "max_name_length",
+        "argType": "number"
       }
     ]
   },
@@ -937,6 +1146,10 @@
       },
       {
         "name": "node_id",
+        "argType": "number"
+      },
+      {
+        "name": "max_name_length",
         "argType": "number"
       }
     ]
@@ -1051,6 +1264,208 @@
       {
         "name": "self_size_length",
         "argType": "number"
+      },
+      {
+        "name": "max_name_length",
+        "argType": "number"
+      }
+    ]
+  },
+  {
+    "name": "get_css_styles",
+    "args": [
+      {
+        "name": "page_size",
+        "argType": "number"
+      },
+      {
+        "name": "page_idx",
+        "argType": "number"
+      },
+      {
+        "name": "page_id",
+        "argType": "number"
+      },
+      {
+        "name": "computed_properties_count",
+        "argType": "number"
+      }
+    ]
+  },
+  {
+    "name": "analyze_heapsnapshot_contexts",
+    "args": [
+      {
+        "name": "file_path_length",
+        "argType": "number"
+      },
+      {
+        "name": "retained_size_length",
+        "argType": "number"
+      },
+      {
+        "name": "scope_info_node_id",
+        "argType": "number"
+      },
+      {
+        "name": "page_idx",
+        "argType": "number"
+      },
+      {
+        "name": "page_size",
+        "argType": "number"
+      },
+      {
+        "name": "max_name_length",
+        "argType": "number"
+      }
+    ]
+  },
+  {
+    "name": "get_devtools_comments",
+    "args": [
+      {
+        "name": "page_id",
+        "argType": "number"
+      },
+      {
+        "name": "timeout",
+        "argType": "number"
+      }
+    ]
+  },
+  {
+    "name": "open_devtools",
+    "args": [
+      {
+        "name": "page_id",
+        "argType": "number"
+      }
+    ]
+  },
+  {
+    "name": "resolve_devtools_comment",
+    "args": [
+      {
+        "name": "page_id",
+        "argType": "number"
+      },
+      {
+        "name": "thread_id_length",
+        "argType": "number"
+      },
+      {
+        "name": "reply_text_length",
+        "argType": "number"
+      }
+    ]
+  },
+  {
+    "name": "reveal_in_devtools",
+    "args": [
+      {
+        "name": "page_id",
+        "argType": "number"
+      },
+      {
+        "name": "panel_name_length",
+        "argType": "number"
+      }
+    ]
+  },
+  {
+    "name": "configure_webauthn",
+    "args": [
+      {
+        "name": "page_id",
+        "argType": "number"
+      },
+      {
+        "name": "enabled",
+        "argType": "boolean"
+      },
+      {
+        "name": "protocol",
+        "argType": "string"
+      },
+      {
+        "name": "transport",
+        "argType": "string"
+      },
+      {
+        "name": "has_resident_key",
+        "argType": "boolean"
+      },
+      {
+        "name": "has_user_verification",
+        "argType": "boolean"
+      },
+      {
+        "name": "is_user_verified",
+        "argType": "boolean"
+      }
+    ]
+  },
+  {
+    "name": "set_logpoints",
+    "args": [
+      {
+        "name": "page_id",
+        "argType": "number"
+      },
+      {
+        "name": "logpoints_count",
+        "argType": "number"
+      }
+    ]
+  },
+  {
+    "name": "mock_network",
+    "args": [
+      {
+        "name": "page_id",
+        "argType": "number"
+      },
+      {
+        "name": "route_length",
+        "argType": "number"
+      },
+      {
+        "name": "resource_type",
+        "argType": "string"
+      },
+      {
+        "name": "body_length",
+        "argType": "number"
+      },
+      {
+        "name": "upstream_length",
+        "argType": "number"
+      },
+      {
+        "name": "abort",
+        "argType": "boolean"
+      },
+      {
+        "name": "allow_origin_length",
+        "argType": "number"
+      }
+    ]
+  },
+  {
+    "name": "remove_network_mock",
+    "args": [
+      {
+        "name": "page_id",
+        "argType": "number"
+      },
+      {
+        "name": "route_length",
+        "argType": "number"
+      },
+      {
+        "name": "resource_type",
+        "argType": "string"
       }
     ]
   }

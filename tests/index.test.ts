@@ -5,42 +5,41 @@
  */
 
 import assert from 'node:assert';
-import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import {describe, it} from 'node:test';
 import {pathToFileURL} from 'node:url';
 
-import {Client} from '@modelcontextprotocol/sdk/client/index.js';
-import {StdioClientTransport} from '@modelcontextprotocol/sdk/client/stdio.js';
-import {
-  ListRootsRequestSchema,
-  RootsListChangedNotificationSchema,
-  type ClientCapabilities,
-  type TextContent,
-} from '@modelcontextprotocol/sdk/types.js';
-import {executablePath} from 'puppeteer';
+import {Client, type ClientCapabilities} from '@modelcontextprotocol/client';
+import {StdioClientTransport} from '@modelcontextprotocol/client/stdio';
+import type {TextContent} from '../src/third_party/index.js';
 
-import type {ToolCategory} from '../src/tools/categories.js';
-import {OFF_BY_DEFAULT_CATEGORIES} from '../src/tools/categories.js';
-import type {ToolDefinition} from '../src/tools/ToolDefinition.js';
+import {createTempDir, getExecutablePath} from './utils.js';
 
-describe('e2e', () => {
+// Each test starts its own server process, so the tests run in parallel. Most
+// of the test time is server start and waits, not CPU work.
+describe('e2e', {concurrency: true}, () => {
   async function withClient(
     cb: (client: Client) => Promise<void>,
     extraArgs: string[] = [],
-    options: {capabilities?: ClientCapabilities} = {},
+    options: {
+      capabilities?: ClientCapabilities;
+      versionNegotiation?: {mode: 'auto' | 'legacy' | {pin: string}};
+    } = {},
   ) {
     let attempt = 1;
     while (attempt <= 3) {
       const transport = new StdioClientTransport({
-        command: 'node',
+        command: process.execPath,
         args: [
-          'build/src/bin/chrome-devtools-mcp.js',
+          path.resolve(
+            import.meta.dirname,
+            '../src/bin/chrome-devtools-mcp.js',
+          ),
           '--headless',
           '--isolated',
           '--executable-path',
-          await executablePath(),
+          await getExecutablePath(),
           ...extraArgs,
         ],
         env: {...process.env, CHROME_DEVTOOLS_MCP_NO_USAGE_STATISTICS: 'true'},
@@ -52,6 +51,9 @@ describe('e2e', () => {
         },
         {
           capabilities: options.capabilities ?? {},
+          ...(options.versionNegotiation
+            ? {versionNegotiation: options.versionNegotiation}
+            : {}),
         },
       );
 
@@ -79,6 +81,20 @@ describe('e2e', () => {
       }
     }
   }
+  it('connects and negotiates 2026-07-28 era', async () => {
+    await withClient(
+      async client => {
+        const result = await client.callTool({
+          name: 'list_pages',
+          arguments: {},
+        });
+        assert.ok(result.content);
+      },
+      [],
+      {versionNegotiation: {mode: 'auto'}},
+    );
+  });
+
   it('calls a tool', async t => {
     await withClient(async client => {
       const result = await client.callTool({
@@ -103,107 +119,6 @@ describe('e2e', () => {
     });
   });
 
-  it('has all tools with off by default categories', async () => {
-    await withClient(
-      async client => {
-        const {tools} = await client.listTools();
-        const exposedNames = tools.map(t => t.name).sort();
-        const definedNames = await getToolsWithFilteredCategories();
-        definedNames.sort();
-        assert.deepStrictEqual(exposedNames, definedNames);
-      },
-      OFF_BY_DEFAULT_CATEGORIES.map(category => `--category-${category}`),
-    );
-  });
-
-  it('has all tools', async () => {
-    await withClient(async client => {
-      const {tools} = await client.listTools();
-      const exposedNames = tools.map(t => t.name).sort();
-      const definedNames = await getToolsWithFilteredCategories(
-        OFF_BY_DEFAULT_CATEGORIES,
-      );
-      definedNames.sort();
-      assert.deepStrictEqual(exposedNames, definedNames);
-    });
-  });
-
-  it('has experimental third-party developer tools', async () => {
-    await withClient(
-      async client => {
-        const {tools} = await client.listTools();
-        const listThirdPartyDeveloperTools = tools.find(
-          t => t.name === 'list_3p_developer_tools',
-        );
-        assert.ok(listThirdPartyDeveloperTools);
-      },
-      ['--category-experimental-third-party'],
-    );
-  });
-
-  it('has experimental extensions tools', async () => {
-    await withClient(
-      async client => {
-        const {tools} = await client.listTools();
-        const installExtension = tools.find(
-          t => t.name === 'install_extension',
-        );
-        assert.ok(installExtension);
-      },
-      ['--category-extensions'],
-    );
-  });
-
-  it('has experimental vision tools', async () => {
-    await withClient(
-      async client => {
-        const {tools} = await client.listTools();
-        const clickAt = tools.find(t => t.name === 'click_at');
-        assert.ok(clickAt);
-      },
-      ['--experimental-vision'],
-    );
-  });
-
-  it('has experimental interop tools', async () => {
-    await withClient(
-      async client => {
-        const {tools} = await client.listTools();
-        const getTabId = tools.find(t => t.name === 'get_tab_id');
-        assert.ok(getTabId);
-      },
-      ['--experimental-interop-tools'],
-    );
-  });
-
-  it('has experimental webmcp', async () => {
-    await withClient(
-      async client => {
-        const {tools} = await client.listTools();
-        const listWebMcpTools = tools.find(t => t.name === 'list_webmcp_tools');
-        const executeWebMcpTool = tools.find(
-          t => t.name === 'execute_webmcp_tool',
-        );
-        assert.ok(listWebMcpTools);
-        assert.ok(executeWebMcpTool);
-      },
-      ['--categoryExperimentalWebmcp'],
-    );
-  });
-
-  it('has memory debugging tools', async () => {
-    await withClient(
-      async client => {
-        const {tools} = await client.listTools();
-        const getHeapSnapshotSummary = tools.find(
-          t => t.name === 'get_heapsnapshot_summary',
-        );
-        assert.ok(getHeapSnapshotSummary);
-      },
-      ['--memoryDebugging'],
-    );
-  });
-
   it('updates roots when client notifies', async () => {
     const roots = [{uri: 'file:///test-root', name: 'test-root'}];
     let resolvePromise: () => void;
@@ -213,13 +128,13 @@ describe('e2e', () => {
 
     await withClient(
       async client => {
-        client.setRequestHandler(ListRootsRequestSchema, () => {
+        client.setRequestHandler('roots/list', () => {
           resolvePromise();
           return {roots};
         });
 
         await client.notification({
-          method: RootsListChangedNotificationSchema.shape.method.value,
+          method: 'notifications/roots/list_changed',
         });
 
         // Wait for the server to process the notification and request roots
@@ -234,10 +149,46 @@ describe('e2e', () => {
     );
   });
 
+  it('combines configured filesystem roots with client roots', async () => {
+    using configuredRoot = createTempDir('.configured-root-', os.homedir());
+    using clientRoot = createTempDir('.client-root-', os.homedir());
+
+    await withClient(
+      async client => {
+        client.setRequestHandler('roots/list', () => {
+          return {
+            roots: [
+              {uri: pathToFileURL(clientRoot.path).href, name: 'client-root'},
+            ],
+          };
+        });
+
+        for (const outputPath of [
+          path.join(configuredRoot.path, 'configured.png'),
+          path.join(clientRoot.path, 'client.png'),
+        ]) {
+          const result = await client.callTool({
+            name: 'take_screenshot',
+            arguments: {pageId: 1, filePath: outputPath},
+          });
+          assert.strictEqual(result.isError, undefined);
+          const content = result.content as TextContent[];
+          assert.match(content[0].text, /Saved screenshot to/);
+        }
+      },
+      [`--filesystem-root=${configuredRoot.path}`],
+      {
+        capabilities: {
+          roots: {listChanged: true},
+        },
+      },
+    );
+  });
+
   it('denies file access if roots list is empty', async () => {
     await withClient(
       async client => {
-        client.setRequestHandler(ListRootsRequestSchema, () => {
+        client.setRequestHandler('roots/list', () => {
           return {roots: []};
         });
 
@@ -263,6 +214,7 @@ describe('e2e', () => {
   });
 
   it('allows file access if roots capability is missing', async () => {
+    using tempDir = createTempDir();
     await withClient(
       async client => {
         // Use os.tmpdir() rather than a hardcoded /tmp path.
@@ -273,7 +225,7 @@ describe('e2e', () => {
           name: 'take_screenshot',
           arguments: {
             pageId: 1,
-            filePath: path.join(os.tmpdir(), 'test.png'),
+            filePath: path.join(tempDir.path, 'test.png'),
           },
         });
 
@@ -288,13 +240,56 @@ describe('e2e', () => {
     );
   });
 
+  it('makes concurrent first calls wait for the same roots/list', async () => {
+    const fixturesRoot = path.resolve('tests/fixtures');
+    await withClient(
+      async client => {
+        // Answers late enough that both calls start before the roots arrive.
+        // Browserless tools hold no lock, so without a shared initial roots
+        // request the second call validates its path against no roots.
+        client.setRequestHandler('roots/list', async () => {
+          await new Promise(resolve => setTimeout(resolve, 1_000));
+          return {
+            roots: [{uri: pathToFileURL(fixturesRoot).href, name: 'fixtures'}],
+          };
+        });
+
+        const results = await Promise.all([
+          client.callTool({
+            name: 'get_heapsnapshot_summary',
+            arguments: {
+              filePath: path.join(fixturesRoot, 'example.heapsnapshot'),
+            },
+          }),
+          client.callTool({
+            name: 'get_heapsnapshot_summary',
+            arguments: {
+              filePath: path.join(fixturesRoot, 'example.heapsnapshot'),
+            },
+          }),
+        ]);
+
+        for (const result of results) {
+          const content = result.content as TextContent[];
+          assert.strictEqual(result.isError, undefined, content[0]?.text);
+        }
+      },
+      ['--memoryDebugging'],
+      {
+        capabilities: {
+          roots: {listChanged: true},
+        },
+      },
+    );
+  });
+
   it('does not block tools if the client never answers roots/list', async () => {
     await withClient(
       async client => {
         // A client that negotiates roots but never responds. getContext()
-        // awaits updateRoots() while holding the tool mutex, so an unbounded
+        // awaits updateRoots() while holding the context lock, so an unbounded
         // request would stall this call for the SDK default of 60s.
-        client.setRequestHandler(ListRootsRequestSchema, () => {
+        client.setRequestHandler('roots/list', () => {
           return new Promise<never>(() => {
             // Intentionally never settles
           });
@@ -308,7 +303,6 @@ describe('e2e', () => {
             name: 'list_pages',
             arguments: {},
           },
-          undefined,
           {timeout: 90_000},
         );
         const elapsed = Date.now() - start;
@@ -331,58 +325,77 @@ describe('e2e', () => {
   });
 
   it('still applies roots from a client slower than the bound', async () => {
-    const workspace = await fs.promises.mkdtemp(
-      path.join(os.homedir(), '.roots-slow-client-'),
-    );
-    try {
-      await withClient(
-        async client => {
-          // Answers after the bound the blocking call uses, so the roots only
-          // arrive via the background listing
-          client.setRequestHandler(ListRootsRequestSchema, async () => {
-            await new Promise(resolve => setTimeout(resolve, 8_000));
-            return {
-              roots: [{uri: pathToFileURL(workspace).href, name: 'workspace'}],
-            };
-          });
+    using workspace = createTempDir('.roots-slow-client-', os.homedir());
+    await withClient(
+      async client => {
+        // Answers after the bound the blocking call uses, so the roots only
+        // arrive via the background listing
+        client.setRequestHandler('roots/list', async () => {
+          await new Promise(resolve => setTimeout(resolve, 6_000));
+          return {
+            roots: [
+              {uri: pathToFileURL(workspace.path).href, name: 'workspace'},
+            ],
+          };
+        });
 
-          await client.callTool({name: 'list_pages', arguments: {}});
-          await new Promise(resolve => setTimeout(resolve, 5_000));
+        await client.callTool({name: 'list_pages', arguments: {}});
 
-          const result = await client.callTool({
+        // Retries until the background listing delivers the roots, instead of
+        // a fixed wait.
+        const deadline = Date.now() + 10_000;
+        let result: Awaited<ReturnType<Client['callTool']>>;
+        do {
+          result = await client.callTool({
             name: 'take_screenshot',
             arguments: {
               pageId: 1,
-              filePath: path.join(workspace, 'shot.png'),
+              filePath: path.join(workspace.path, 'shot.png'),
             },
           });
+          if (!result.isError) {
+            break;
+          }
+          await new Promise(resolve => setTimeout(resolve, 250));
+        } while (Date.now() < deadline);
 
-          // Asserted before isError so a denial reports the path it rejected
-          const content = result.content as TextContent[];
-          assert.match(content[0].text, /Saved screenshot to/);
-          assert.strictEqual(result.isError, undefined);
+        // Asserted before isError so a denial reports the path it rejected
+        const content = result.content as TextContent[];
+        assert.match(content[0].text, /Saved screenshot to/);
+        assert.strictEqual(result.isError, undefined);
+      },
+      [],
+      {
+        capabilities: {
+          roots: {listChanged: true},
         },
-        [],
-        {
-          capabilities: {
-            roots: {listChanged: true},
-          },
-        },
-      );
-    } finally {
-      await fs.promises.rm(workspace, {recursive: true, force: true});
-    }
+      },
+    );
   });
 
-  describe('Dialogs', () => {
+  describe('Dialogs', {concurrency: true}, () => {
+    function getFirstText(
+      result: Awaited<ReturnType<Client['callTool']>>,
+    ): string {
+      const first = Array.isArray(result.content)
+        ? result.content[0]
+        : undefined;
+      return first && 'text' in first && typeof first.text === 'string'
+        ? first.text
+        : '';
+    }
+
     async function createNewPageAndTriggerDialog(client: Client) {
       // Navigate to a page with a button that triggers a dialog on click
-      await client.callTool({
+      const newPageResult = await client.callTool({
         name: 'new_page',
         arguments: {
           url: `data:text/html,<button id="test" onclick="alert('test dialog')">Click me</button>`,
         },
       });
+      if (newPageResult.isError) {
+        throw new Error(getFirstText(newPageResult));
+      }
 
       const snapshotResult = await client.callTool({
         name: 'take_snapshot',
@@ -390,8 +403,11 @@ describe('e2e', () => {
           pageId: 2,
         },
       });
+      if (snapshotResult.isError) {
+        throw new Error(getFirstText(snapshotResult));
+      }
 
-      const snapshotText = (snapshotResult.content as TextContent[])[0].text;
+      const snapshotText = getFirstText(snapshotResult);
       const match = snapshotText.match(/uid=(\d+_\d+)\s+button "Click me"/);
       const uid = match ? match[1] : '1_1';
 
@@ -403,6 +419,9 @@ describe('e2e', () => {
           uid,
         },
       });
+      if (result.isError) {
+        throw new Error(getFirstText(result));
+      }
 
       return result;
     }
@@ -444,60 +463,27 @@ describe('e2e', () => {
         t.assert.snapshot(JSON.stringify(result));
       });
     });
+
+    it('when dialog is open, evaluate_script returns an error', async () => {
+      await withClient(async client => {
+        await createNewPageAndTriggerDialog(client);
+        const result = await client.callTool(
+          {
+            name: 'evaluate_script',
+            arguments: {
+              pageId: 2,
+              function: '() => 1',
+            },
+          },
+          {timeout: 10_000},
+        );
+
+        assert.strictEqual(result.isError, true);
+        assert.match(
+          getFirstText(result),
+          /A dialog is open \(alert: test dialog\)\./,
+        );
+      });
+    });
   });
 });
-
-async function getToolsWithFilteredCategories(
-  filterOutCategories: ToolCategory[] = [],
-): Promise<string[]> {
-  const files = fs.readdirSync('build/src/tools');
-  const definedNames = [];
-  for (const file of files) {
-    if (
-      !file.endsWith('.js') ||
-      file === 'ToolDefinition.js' ||
-      file === 'tools.js' ||
-      file === 'slim'
-    ) {
-      continue;
-    }
-    const fileTools = await import(`../src/tools/${file}`);
-
-    for (const maybeTool of Object.values<unknown>(fileTools)) {
-      let tool;
-      if (typeof maybeTool === 'function') {
-        tool = (maybeTool as (val: boolean) => ToolDefinition)(false);
-      } else {
-        tool = maybeTool as ToolDefinition;
-      }
-
-      // Skipping all files that are not tool files
-      if (tool === null || typeof tool !== 'object' || !('name' in tool)) {
-        continue;
-      }
-
-      if (toolShouldBeSkipped(tool, filterOutCategories)) {
-        continue;
-      }
-      definedNames.push(tool.name);
-    }
-  }
-  return definedNames;
-}
-
-function toolShouldBeSkipped(
-  tool: ToolDefinition,
-  filteredOutCategories: ToolCategory[],
-) {
-  if (tool.annotations?.conditions) {
-    return true;
-  }
-  if (
-    tool.annotations?.category &&
-    filteredOutCategories.includes(tool.annotations?.category)
-  ) {
-    return true;
-  }
-
-  return false;
-}

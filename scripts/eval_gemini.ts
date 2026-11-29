@@ -10,17 +10,20 @@ import {pathToFileURL} from 'node:url';
 import {parseArgs} from 'node:util';
 
 import {GoogleGenAI, mcpToTool} from '@google/genai';
-import {Client} from '@modelcontextprotocol/sdk/client/index.js';
-import {StdioClientTransport} from '@modelcontextprotocol/sdk/client/stdio.js';
 
-import {TestServer} from '../build/tests/server.js';
+import {Client} from '@modelcontextprotocol/client';
+import {StdioClientTransport} from '@modelcontextprotocol/client/stdio';
+import {TestServer} from '../out/Default/gen/tests/server.js';
+
+import {
+  Result,
+  type CapturedFunctionCall,
+  type TestScenario,
+} from './eval_result.ts';
 
 const ROOT_DIR = path.resolve(import.meta.dirname, '..');
 const SCENARIOS_DIR = path.join(import.meta.dirname, 'eval_scenarios');
 const SKILL_PATH = path.join(ROOT_DIR, 'skills', 'chrome-devtools', 'SKILL.md');
-
-import type {CapturedFunctionCall, TestScenario} from './eval_result.ts';
-import {Result} from './eval_result.ts';
 export type {CapturedFunctionCall, TestScenario};
 export {Result};
 
@@ -41,6 +44,7 @@ async function runSingleScenario(
   modelId: string,
   debug: boolean,
   includeSkill: boolean,
+  skillPath: string = SKILL_PATH,
   extraServerArgs: string[] = [],
 ): Promise<void> {
   const debugLog = (...args: unknown[]) => {
@@ -62,12 +66,12 @@ async function runSingleScenario(
 
     // Prepend skill content if requested
     if (includeSkill) {
-      if (!fs.existsSync(SKILL_PATH)) {
+      if (!fs.existsSync(skillPath)) {
         throw new Error(
-          `Skill file not found at ${SKILL_PATH}. Please ensure the skill file exists.`,
+          `Skill file not found at ${skillPath}. Please ensure the skill file exists.`,
         );
       }
-      const skillContent = fs.readFileSync(SKILL_PATH, 'utf-8');
+      const skillContent = fs.readFileSync(skillPath, 'utf-8');
       scenario.prompt = `${skillContent}\n\n---\n\n${scenario.prompt}`;
     }
 
@@ -89,7 +93,7 @@ async function runSingleScenario(
     // Path to the compiled MCP server
     const serverPath = path.join(
       ROOT_DIR,
-      'build/src/bin/chrome-devtools-mcp.js',
+      'out/Default/gen/src/bin/chrome-devtools-mcp.js',
     );
     if (!fs.existsSync(serverPath)) {
       throw new Error(
@@ -106,7 +110,7 @@ async function runSingleScenario(
     });
     env['CHROME_DEVTOOLS_MCP_NO_USAGE_STATISTICS'] = 'true';
 
-    const args = [serverPath];
+    const args = [serverPath, '--isolated'];
     if (!debug) {
       args.push('--headless');
     }
@@ -148,7 +152,8 @@ async function runSingleScenario(
       return response;
     };
 
-    const ai = new GoogleGenAI({apiKey});
+    // Preview models require v1beta; @google/genai v3 defaults to v1.
+    const ai = new GoogleGenAI({apiKey, apiVersion: 'v1beta'});
 
     debugLog(`\n--- Prompt ---\n${scenario.prompt}`);
 
@@ -166,7 +171,7 @@ async function runSingleScenario(
     debugLog(`\n--- Response ---\n${result.text}`);
 
     debugLog('\nVerifying expectations...');
-    scenario.expectations(new Result(allCalls, args));
+    scenario.expectations(new Result(allCalls, args, result.text ?? ''));
   } finally {
     try {
       await client?.close();
@@ -200,6 +205,9 @@ async function main() {
         type: 'boolean',
         default: false,
       },
+      'skill-path': {
+        type: 'string',
+      },
       'server-args': {
         type: 'string',
       },
@@ -210,7 +218,10 @@ async function main() {
   const modelId = values.model;
   const debug = values.debug;
   const repeat = values.repeat;
-  const includeSkill = values['include-skill'];
+  const includeSkill = values['include-skill'] || Boolean(values['skill-path']);
+  const skillPath = values['skill-path']
+    ? path.resolve(ROOT_DIR, values['skill-path'])
+    : SKILL_PATH;
   const extraServerArgs = values['server-args']
     ? values['server-args'].split(/\s+/)
     : [];
@@ -245,6 +256,7 @@ async function main() {
             modelId,
             debug,
             includeSkill,
+            skillPath,
             extraServerArgs,
           );
           console.log(`✔ ${path.relative(ROOT_DIR, scenarioPath)} (Run ${i})`);
@@ -256,7 +268,7 @@ async function main() {
           console.error(e);
           failureCount++;
         } finally {
-          server.restore();
+          server.reset();
         }
       }
     }

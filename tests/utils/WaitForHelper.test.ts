@@ -7,11 +7,56 @@
 import assert from 'node:assert';
 import {describe, it} from 'node:test';
 
+import sinon from 'sinon';
+
+import {WaitForHelper} from '../../src/utils/WaitForHelper.js';
+import {
+  createMockDialog,
+  createMockPuppeteerPage,
+  createMockPuppeteerTarget,
+} from '../mocks.js';
 import {serverHooks} from '../server.js';
 import {html, withMcpContext} from '../utils.js';
 
 describe('WaitForHelper', () => {
   const server = serverHooks();
+
+  it('aborts the action signal when an unhandled dialog opens', async () => {
+    const pptrPage = createMockPuppeteerPage();
+    pptrPage.url.returns('https://example.com');
+    pptrPage.waitForNavigation.returns(Promise.withResolvers<null>().promise);
+    const helper = new WaitForHelper(pptrPage, 1, 1);
+
+    await assert.rejects(
+      helper.waitForEventsAfterAction(async signal => {
+        const aborted = new Promise<never>((_, reject) => {
+          signal.addEventListener('abort', () => reject(signal.reason), {
+            once: true,
+          });
+        });
+        pptrPage.emit('dialog', createMockDialog({message: 'Alert!'}));
+        await aborted;
+      }),
+      {
+        message: 'Action interrupted by a dialog',
+      },
+    );
+  });
+
+  it('resolves timeout immediately when dialog aborts during an action that does not throw', async () => {
+    const clock = sinon.useFakeTimers({toFake: ['setTimeout', 'clearTimeout']});
+    const pptrPage = createMockPuppeteerPage();
+    pptrPage.url.returns('https://example.com');
+    pptrPage.waitForNavigation.returns(Promise.withResolvers<null>().promise);
+    const helper = new WaitForHelper(pptrPage, 1, 1);
+
+    const result = await helper.waitForEventsAfterAction(async () => {
+      pptrPage.emit('dialog', createMockDialog({message: 'Leave site?'}));
+    });
+
+    assert.strictEqual(result.dialogHandled, false);
+    assert.strictEqual(clock.countTimers(), 0);
+  });
 
   it('does not stall when an action opens a dialog without handleDialog', async () => {
     await withMcpContext(async (response, context) => {
@@ -21,7 +66,7 @@ describe('WaitForHelper', () => {
       // The action opens a dialog asynchronously and passes no handleDialog.
       // The dialog leaves the renderer paused; without the fix,
       // waitForStableDom's setup evaluation would hang until protocolTimeout
-      // (~180s) while the tool mutex is held, freezing the session.
+      // (~180s) while the context lock is held, freezing the session.
       try {
         const result = await Promise.race([
           mcpPage.waitForEventsAfterAction(async () => {
@@ -36,10 +81,11 @@ describe('WaitForHelper', () => {
           ),
         ]);
 
-        assert(
-          result !== 'stalled',
-          'stalled because a dialog was shown; would time out with ProtocolError',
-        );
+        if (result === 'stalled') {
+          assert.fail(
+            'stalled because a dialog was shown; would time out with ProtocolError',
+          );
+        }
         // The dialog was detected but not handled (no handleDialog was passed).
         assert.strictEqual(result.dialogHandled, false);
         // The dialog is still open and recorded, so the next blockedByDialog tool
@@ -53,9 +99,12 @@ describe('WaitForHelper', () => {
 
   it('awaits navigation when action takes longer than expectNavigationIn', async () => {
     await withMcpContext(async (response, context) => {
+      server.addHtmlRoute('/nav-initial', html`<main>initial</main>`);
       server.addHtmlRoute('/nav-target', html`<main>navigated</main>`);
+      const startUrl = server.getRoute('/nav-initial');
       const url = server.getRoute('/nav-target');
       const mcpPage = context.getSelectedMcpPage();
+      await mcpPage.pptrPage.goto(startUrl);
 
       const result = await mcpPage.waitForEventsAfterAction(
         async () => {
@@ -133,6 +182,26 @@ describe('WaitForHelper', () => {
     });
   });
 
+  it('captures a reload that keeps the URL', async () => {
+    await withMcpContext(async (response, context) => {
+      server.addHtmlRoute('/nav-reload', html`<main>reload</main>`);
+      const url = server.getRoute('/nav-reload');
+      const mcpPage = context.getSelectedMcpPage();
+      await mcpPage.pptrPage.goto(url);
+
+      const result = await mcpPage.waitForEventsAfterAction(
+        async () => {
+          await mcpPage.pptrPage.evaluate(() => {
+            setTimeout(() => location.reload(), 0);
+          });
+        },
+        {waitForStableDom: false, expectNavigationIn: 1000},
+      );
+
+      assert.strictEqual(result.navigatedToUrl, url);
+    });
+  });
+
   it('captures navigatedToUrl for same-document navigation alone', async () => {
     await withMcpContext(async (response, context) => {
       server.addHtmlRoute('/nav-start-push', html`<main>start push</main>`);
@@ -153,5 +222,44 @@ describe('WaitForHelper', () => {
 
       assert.strictEqual(result.navigatedToUrl, targetUrl);
     });
+  });
+
+  it('does not capture navigatedToUrl for same-document navigation to the same URL', async () => {
+    await withMcpContext(async (response, context) => {
+      server.addHtmlRoute('/nav-replace', html`<main>replace</main>`);
+      const mcpPage = context.getSelectedMcpPage();
+      await mcpPage.pptrPage.goto(server.getRoute('/nav-replace'));
+
+      const result = await mcpPage.waitForEventsAfterAction(
+        async () => {
+          await mcpPage.pptrPage.evaluate(() => {
+            history.replaceState({}, '', location.href);
+          });
+        },
+        {waitForStableDom: false},
+      );
+
+      assert.strictEqual(result.navigatedToUrl, undefined);
+    });
+  });
+
+  it('captures popup targets opened by the action', async () => {
+    const pptrPage = createMockPuppeteerPage();
+    pptrPage.url.returns('https://example.com');
+    pptrPage.waitForNavigation.returns(Promise.withResolvers<null>().promise);
+    const popupPage = createMockPuppeteerPage();
+    const popupTarget = createMockPuppeteerTarget({page: popupPage});
+    const helper = new WaitForHelper(pptrPage, 1, 1);
+
+    const result = await helper.waitForEventsAfterAction(
+      async () => {
+        assert.strictEqual(pptrPage.listenerCount('popup'), 1);
+        pptrPage.emit('popup', popupPage);
+      },
+      {waitForStableDom: false, expectNavigationIn: 0},
+    );
+
+    assert.strictEqual(result.openedPages?.has(popupTarget), true);
+    assert.strictEqual(pptrPage.listenerCount('popup'), 0);
   });
 });

@@ -12,13 +12,16 @@ export interface CapturedFunctionCall {
 }
 
 export class Result {
-  private nextCallIndex = 0;
-  public readonly calls: CapturedFunctionCall[];
-  public readonly serverArgs: string[];
+  #nextCallIndex = 0;
+  readonly calls: CapturedFunctionCall[];
+  readonly serverArgs: string[];
+  /** The model's final response text. */
+  readonly text: string;
 
-  constructor(calls: CapturedFunctionCall[], serverArgs: string[]) {
+  constructor(calls: CapturedFunctionCall[], serverArgs: string[], text = '') {
     this.calls = calls;
     this.serverArgs = serverArgs;
+    this.text = text;
   }
 
   get hasPageIdRouting(): boolean {
@@ -26,28 +29,32 @@ export class Result {
   }
 
   get remainingCalls(): CapturedFunctionCall[] {
-    return this.calls.slice(this.nextCallIndex);
+    return this.calls.slice(this.#nextCallIndex);
   }
 
   /**
    * Consumes initial page navigation/setup boilerplate.
-   * - Ignores/skips leading list_pages calls.
+   * - Ignores/skips leading or trailing list_pages calls.
    * - Asserts that new_page or navigate_page was called.
    * - Determines the expected pageId.
    * - Returns the active pageId.
    */
   consumePageNavigation(): number | undefined {
-    if (this.calls[this.nextCallIndex]?.name === 'list_pages') {
-      this.nextCallIndex++;
+    if (this.calls[this.#nextCallIndex]?.name === 'list_pages') {
+      this.#nextCallIndex++;
     }
 
-    const navCall = this.calls[this.nextCallIndex];
+    const navCall = this.calls[this.#nextCallIndex];
     assert.ok(
       navCall &&
         (navCall.name === 'new_page' || navCall.name === 'navigate_page'),
       `Expected navigation call (new_page or navigate_page), but got: ${navCall?.name || 'none'}`,
     );
-    this.nextCallIndex++;
+    this.#nextCallIndex++;
+
+    if (this.calls[this.#nextCallIndex]?.name === 'list_pages') {
+      this.#nextCallIndex++;
+    }
 
     const isNewPage = navCall.name === 'new_page';
     let pageId: number | undefined;
@@ -66,15 +73,15 @@ export class Result {
     name: string,
     expectedArgs?: Record<string, unknown>,
   ): CapturedFunctionCall {
-    const call = this.calls[this.nextCallIndex];
+    const call = this.calls[this.#nextCallIndex];
     assert.ok(
       call,
-      `Expected call at index ${this.nextCallIndex} (name: '${name}') to exist`,
+      `Expected call at index ${this.#nextCallIndex} (name: '${name}') to exist`,
     );
     assert.strictEqual(
       call.name,
       name,
-      `Expected call at index ${this.nextCallIndex} to be '${name}', but got '${call.name}'`,
+      `Expected call at index ${this.#nextCallIndex} to be '${name}', but got '${call.name}'`,
     );
 
     if (expectedArgs) {
@@ -89,8 +96,22 @@ export class Result {
       }
     }
 
-    this.nextCallIndex++;
+    this.#nextCallIndex++;
     return call;
+  }
+
+  /**
+   * Asserts that the model's response contains every given substring,
+   * ignoring case.
+   */
+  assertTextIncludes(...substrings: string[]): void {
+    const textInLowerCase = this.text.toLowerCase();
+    for (const substring of substrings) {
+      assert.ok(
+        textInLowerCase.includes(substring.toLowerCase()),
+        `Expected response to mention '${substring}'. Response: ${this.text}`,
+      );
+    }
   }
 }
 

@@ -4,13 +4,20 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+import assert from 'node:assert';
 import {describe, it} from 'node:test';
+
+import sinon from 'sinon';
 
 import {SymbolizedError} from '../../src/devtools/DevtoolsUtils.js';
 import {ConsoleFormatter} from '../../src/formatters/ConsoleFormatter.js';
 import {UncaughtError} from '../../src/collectors/PageCollector.js';
-import type {ConsoleMessage, Protocol} from '../../src/third_party/index.js';
-import type {DevTools} from '../../src/third_party/index.js';
+import type {
+  ConsoleMessage,
+  Protocol,
+  DevTools,
+} from '../../src/third_party/browser.js';
+import {createMockCDPSession, createMockCdpJSHandle} from '../mocks.js';
 
 interface MockConsoleMessage {
   type: () => string;
@@ -20,6 +27,7 @@ interface MockConsoleMessage {
     remoteObject: () => Protocol.Runtime.RemoteObject;
   }>;
   stackTrace?: DevTools.StackTrace.StackTrace.StackTrace;
+  _targetId?: () => string;
 }
 
 const createMockMessage = (
@@ -607,6 +615,7 @@ describe('ConsoleFormatter', () => {
             column: i,
             url: 'main.js',
             name: `fn${i}`,
+            toUiLocation: () => null,
           });
         }
         const stackTrace = {
@@ -803,5 +812,286 @@ describe('ConsoleFormatter', () => {
         });
       },
     );
+
+    formatterTestDetailed(
+      'formats an async fragment with a description longer than the separator line',
+      async () => {
+        const message = createMockMessage({
+          type: () => 'error',
+          text: () => 'TypeError: Cannot read properties of undefined',
+        });
+        const stackTrace = {
+          syncFragment: {
+            frames: [
+              {
+                line: 10,
+                column: 2,
+                url: 'Component.tsx',
+                name: 'MyVeryLongReactComponentNameThatExceedsFortyCharacters',
+              },
+            ],
+          },
+          asyncFragments: [
+            {
+              description:
+                '<MyVeryLongReactComponentNameThatExceedsFortyCharacters>',
+              frames: [
+                {
+                  line: 5,
+                  column: 2,
+                  url: 'App.tsx',
+                  name: 'App',
+                },
+              ],
+            },
+          ],
+        } as unknown as DevTools.StackTrace.StackTrace.StackTrace;
+
+        return await ConsoleFormatter.from(message, {
+          id: 17,
+          resolvedStackTraceForTesting: stackTrace,
+        });
+      },
+    );
+
+    formatterTestDetailed(
+      'formats the position of a wasm frame as a hex byte offset',
+      async () => {
+        const message = createMockMessage({
+          type: () => 'log',
+          text: () => 'from wasm',
+        });
+        const stackTrace = {
+          syncFragment: {
+            frames: [
+              {
+                line: 0,
+                column: 45,
+                url: 'wasm://wasm/c9772ffe',
+                name: '$run',
+              },
+              {
+                line: 4,
+                column: 12,
+                url: 'main.js',
+                name: 'start',
+              },
+            ],
+          },
+          asyncFragments: [],
+        } as unknown as DevTools.StackTrace.StackTrace.StackTrace;
+
+        return await ConsoleFormatter.from(message, {
+          id: 18,
+          resolvedStackTraceForTesting: stackTrace,
+        });
+      },
+    );
+  });
+
+  it('resolves the cause of an UncaughtError on its session', async t => {
+    const session = createMockCDPSession();
+    const send: sinon.SinonStub = session.send;
+    send.onFirstCall().resolves({
+      result: [
+        {
+          name: 'cause',
+          configurable: true,
+          enumerable: false,
+          value: {
+            type: 'object',
+            subtype: 'error',
+            objectId: 'cause-id',
+            description: 'Error: root cause',
+          },
+        },
+      ],
+    });
+    send.onSecondCall().resolves({
+      exceptionDetails: {
+        exceptionId: 2,
+        lineNumber: 0,
+        columnNumber: 0,
+        text: 'root cause',
+      },
+    });
+    const error = new UncaughtError(
+      {
+        exceptionId: 1,
+        lineNumber: 0,
+        columnNumber: 5,
+        exception: {
+          type: 'object',
+          subtype: 'error',
+          objectId: 'error-id',
+          description: 'Error: wrapper',
+        },
+        text: 'Uncaught',
+      },
+      '<mock target ID>',
+      session,
+    );
+
+    const formatter = await ConsoleFormatter.from(error, {
+      id: 18,
+      fetchDetailedData: true,
+      resolvedStackTraceForTesting: {
+        syncFragment: {
+          frames: [{line: 1, column: 1, url: 'main.js', name: 'main'}],
+        },
+        asyncFragments: [],
+      } as unknown as DevTools.StackTrace.StackTrace.StackTrace,
+    });
+
+    sinon.assert.calledWithExactly(send.firstCall, 'Runtime.getProperties', {
+      objectId: 'error-id',
+    });
+    sinon.assert.calledWithExactly(
+      send.secondCall,
+      'Runtime.getExceptionDetails',
+      {errorObjectId: 'cause-id'},
+    );
+    t.assert.match(formatter.toStringDetailed(), /Caused by: root cause/);
+  });
+
+  it('resolves an Error argument on the session of its handle', async t => {
+    const session = createMockCDPSession();
+    const send: sinon.SinonStub = session.send;
+    send
+      .withArgs('Runtime.getExceptionDetails', {errorObjectId: 'arg-error-id'})
+      .resolves({
+        exceptionDetails: {
+          exceptionId: 1,
+          lineNumber: 0,
+          columnNumber: 0,
+          text: 'resolved on the handle session',
+        },
+      });
+    const message = createMockMessage({
+      type: () => 'error',
+      text: () => 'failed',
+      _targetId: () => '<mock target ID>',
+      args: () => [
+        createMockCdpJSHandle(
+          {
+            type: 'object',
+            subtype: 'error',
+            objectId: 'arg-error-id',
+            description: 'Error: boom',
+          },
+          session,
+        ),
+      ],
+    });
+
+    const formatter = await ConsoleFormatter.from(message, {
+      id: 19,
+      fetchDetailedData: true,
+    });
+
+    sinon.assert.calledWithExactly(
+      send.firstCall,
+      'Runtime.getExceptionDetails',
+      {errorObjectId: 'arg-error-id'},
+    );
+    t.assert.match(
+      formatter.toStringDetailed(),
+      /Arg #0: resolved on the handle session/,
+    );
+  });
+});
+
+describe('ConsoleFormatter arguments', () => {
+  it('formats non-JSON arguments from their preview and keeps JSON for plain values', async () => {
+    const message = createMockMessage({
+      type: () => 'log',
+      text: () => 'values',
+      args: () => [
+        {
+          jsonValue: async () => ({}),
+          remoteObject: () => ({
+            type: 'object',
+            subtype: 'map',
+            description: 'Map(1)',
+            preview: {
+              type: 'object',
+              subtype: 'map',
+              description: 'Map(1)',
+              overflow: false,
+              properties: [{name: 'size', type: 'number', value: '1'}],
+              entries: [
+                {
+                  key: {
+                    type: 'number',
+                    description: '1',
+                    overflow: false,
+                    properties: [],
+                  },
+                  value: {
+                    type: 'number',
+                    description: '2',
+                    overflow: false,
+                    properties: [],
+                  },
+                },
+              ],
+            },
+          }),
+        },
+        {
+          jsonValue: async () => {
+            throw new Error('Object reference chain is too long');
+          },
+          remoteObject: () => ({
+            type: 'object',
+            description: 'Object',
+            preview: {
+              type: 'object',
+              description: 'Object',
+              overflow: false,
+              properties: [
+                {name: 'name', type: 'string', value: 'cyc'},
+                {name: 'self', type: 'object', value: 'Object'},
+              ],
+            },
+          }),
+        },
+        {
+          jsonValue: async () => ({a: 1}),
+          remoteObject: () => ({type: 'object'}),
+        },
+      ],
+    });
+    const formatter = await ConsoleFormatter.from(message, {
+      id: 1,
+      fetchDetailedData: true,
+    });
+    assert.deepStrictEqual(formatter.toJSONDetailed().args, [
+      'Map(1) {1 => 2}',
+      "{name: 'cyc', self: {…}}",
+      '{"a":1}',
+    ]);
+  });
+
+  it('reports an argument without a preview whose jsonValue() fails as unavailable', async () => {
+    const message = createMockMessage({
+      type: () => 'log',
+      text: () => 'gone',
+      args: () => [
+        {
+          jsonValue: async () => {
+            throw new Error('Execution context was destroyed');
+          },
+          remoteObject: () => ({type: 'object', description: 'Object'}),
+        },
+      ],
+    });
+    const formatter = await ConsoleFormatter.from(message, {
+      id: 1,
+      fetchDetailedData: true,
+    });
+    assert.deepStrictEqual(formatter.toJSONDetailed().args, [
+      '<error: Argument 0 is no longer available>',
+    ]);
   });
 });

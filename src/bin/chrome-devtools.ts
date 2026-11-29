@@ -6,11 +6,7 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
-process.title = 'chrome-devtools';
-
 import process from 'node:process';
-
-import type {Options, PositionalOptions} from 'yargs';
 
 import {
   startDaemon,
@@ -25,17 +21,25 @@ import {
   serializeArgs,
   assertValidSessionId,
 } from '../daemon/utils.js';
-import {logDisclaimers} from '../index.js';
-import {hideBin, yargs, type CallToolResult} from '../third_party/index.js';
+import {logDisclaimers} from '../utils/disclaimers.js';
+import {stripTerminalEscapes} from '../utils/logger.js';
+import {hideBin, yargs} from '../third_party/cli.js';
+import type {CallToolResult} from '../third_party/index.js';
 import {checkForUpdates} from '../utils/check-for-updates.js';
 import {VERSION} from '../version.js';
 
-import {commands} from '../config/cli-options.js';
 import {
-  mcpOptions,
-  parseArguments,
-  getMcpOptionsForViaCli,
-} from '../config/mcp-options.js';
+  buildCommand,
+  getCommandArgSpec,
+  registerCommandArgs,
+  shieldLiteralArgs,
+} from '../config/cli-commands.js';
+import {commands} from '../config/cli-options.js';
+import {getCliOptions} from '../config/mcp-options.js';
+
+import {ConfigParser} from '../config/ConfigParser.js';
+
+process.title = 'chrome-devtools';
 
 await checkForUpdates(
   'Run `npm install -g chrome-devtools-mcp@latest` and `chrome-devtools start` to update and restart the daemon.',
@@ -43,28 +47,34 @@ await checkForUpdates(
 
 const DEFAULT_CLI_ARGS = ['--viaCli'];
 
-async function start(args: string[], sessionId: string) {
+async function start(
+  args: string[],
+  sessionId: string,
+  stopExisting = false,
+): Promise<void> {
   const combinedArgs = [...DEFAULT_CLI_ARGS, ...args];
+  // Validates the arguments and the config file before starting the daemon.
+  const parsedArgs = new ConfigParser(VERSION, [
+    process.execPath,
+    process.argv[1],
+    ...combinedArgs,
+  ]).parse();
+  if (stopExisting && isDaemonRunning(sessionId)) {
+    await stopDaemon(sessionId);
+  }
   await startDaemon(combinedArgs, sessionId);
-  logDisclaimers(parseArguments(VERSION, combinedArgs));
+  logDisclaimers(parsedArgs);
 }
 
-function getCliOptions() {
-  const options: Partial<typeof mcpOptions> = {
-    ...getMcpOptionsForViaCli(),
-  };
+const {argv: cliArgs, restore: restoreLiteralArg} = shieldLiteralArgs(
+  hideBin(process.argv),
+  commandName => {
+    const commandDef = commands[commandName];
+    return commandDef ? getCommandArgSpec(commandDef.args) : undefined;
+  },
+);
 
-  // Missing CLI serialization.
-  delete options.viewport;
-
-  // Change the defaults for the CLI.
-  delete options.experimentalStructuredContent;
-  delete options.experimentalInteropTools;
-
-  return options;
-}
-
-const y = yargs(hideBin(process.argv))
+const y = yargs(cliArgs)
   .locale('en') // Force English to ensure error string matching works in .fail, all custom messages we output are in English anyways
   .scriptName('chrome-devtools')
   .showHelpOnFail(true)
@@ -75,7 +85,7 @@ const y = yargs(hideBin(process.argv))
   .option('sessionId', {
     type: 'string',
     description: 'Session ID for daemon scoping',
-    default: '',
+    default: process.env.CD4A_INTERNAL_DAEMON_SESSION_ID || '',
     hidden: true,
     coerce: (sessionId: string) => {
       assertValidSessionId(sessionId);
@@ -106,7 +116,10 @@ const y = yargs(hideBin(process.argv))
         );
         console.error('   - CORRECT:   chrome-devtools click 1 "1_2"');
         console.error(
-          '2. Optional parameters are passed as double-dash options/flags (e.g. --dblClick true).',
+          '   - CORRECT:   chrome-devtools evaluate_script "() => document.title" --pageId 1',
+        );
+        console.error(
+          '2. Optional parameters are passed as double-dash options/flags (e.g. --dblClick true), except optional positional parameters shown in command help.',
         );
         console.error(
           '3. Make sure to escape quotes properly for your shell environment.',
@@ -134,29 +147,8 @@ y.command(
       )
       .strict(),
   async argv => {
-    if (isDaemonRunning(argv.sessionId)) {
-      await stopDaemon(argv.sessionId);
-    }
-    // Defaults but we do not want to affect the yargs conflict resolution.
-    if (
-      argv.isolated === undefined &&
-      argv.userDataDir === undefined &&
-      !argv.autoConnect &&
-      !argv.browserUrl &&
-      !argv.wsEndpoint
-    ) {
-      argv.isolated = true;
-    }
-    if (
-      argv.headless === undefined &&
-      !argv.autoConnect &&
-      !argv.browserUrl &&
-      !argv.wsEndpoint
-    ) {
-      argv.headless = true;
-    }
-    const args = serializeArgs(mcpOptions, argv);
-    await start(args, argv.sessionId);
+    const args = serializeArgs(getCliOptions(), argv);
+    await start(args, argv.sessionId, /* stopExisting= */ true);
     process.exit(0);
   },
 ).strict(); // Re-enable strict validation for other commands; this is applied to the yargs instance itself
@@ -212,83 +204,35 @@ y.command(
 
 for (const [commandName, commandDef] of Object.entries(commands)) {
   const args = commandDef.args;
-  const requiredArgNames = Object.keys(args).filter(
-    name => args[name].required,
-  );
-
-  const optionalArgNames = Object.keys(args).filter(
-    name => !args[name].required,
-  );
-
-  let commandStr = commandName;
-  for (const arg of requiredArgNames) {
-    commandStr += ` <${arg}>`;
-  }
-
-  for (const arg of optionalArgNames) {
-    commandStr += ` [--${arg}]`;
-  }
+  const {command, usage} = buildCommand(commandName, args);
 
   y.command(
-    commandStr,
+    command,
     commandDef.description,
     y => {
+      y.usage(usage);
       y.option('output-format', {
         choices: ['md', 'json'],
         default: 'md',
       });
-      for (const [argName, opt] of Object.entries(args)) {
-        const type =
-          opt.type === 'integer' || opt.type === 'number'
-            ? 'number'
-            : opt.type === 'boolean'
-              ? 'boolean'
-              : opt.type === 'array'
-                ? 'array'
-                : 'string';
-
-        if (opt.required) {
-          const options: PositionalOptions = {
-            describe: opt.description,
-            type: type as PositionalOptions['type'],
-          };
-          if (opt.default !== undefined) {
-            options.default = opt.default;
-          }
-          if (opt.enum) {
-            options.choices = opt.enum as Array<string | number>;
-          }
-          y.positional(argName, options);
-        } else {
-          const options: Options = {
-            describe: opt.description,
-            type: type as Options['type'],
-          };
-          if (opt.default !== undefined) {
-            options.default = opt.default;
-          }
-          if (opt.enum) {
-            options.choices = opt.enum as Array<string | number>;
-          }
-          y.option(argName, options);
-        }
-      }
+      registerCommandArgs(y, args);
     },
     async argv => {
       const sessionId = argv.sessionId as string;
       try {
-        const versionWarningPromise = isDaemonRunning(sessionId)
+        const daemonRunning = isDaemonRunning(sessionId);
+        const versionWarningPromise = daemonRunning
           ? verifyDaemonVersion(sessionId, VERSION)
           : Promise.resolve(undefined);
 
-        if (!isDaemonRunning(sessionId)) {
-          await start(serializeArgs(mcpOptions, argv), sessionId);
+        if (!daemonRunning) {
+          await start([], sessionId);
         }
 
         const commandArgs: Record<string, unknown> = {};
         for (const argName of Object.keys(args)) {
           if (argName in argv) {
-            commandArgs[argName] = argv[argName];
+            commandArgs[argName] = restoreLiteralArg(argv[argName]);
           }
         }
 
@@ -303,13 +247,15 @@ for (const [commandName, commandDef] of Object.entries(commands)) {
 
         if (response.success) {
           console.log(
-            await handleResponse(
-              JSON.parse(response.result) as unknown as CallToolResult,
-              argv['output-format'] as 'json' | 'md',
+            stripTerminalEscapes(
+              await handleResponse(
+                JSON.parse(response.result) as unknown as CallToolResult,
+                argv['output-format'] as 'json' | 'md',
+              ),
             ),
           );
         } else {
-          console.error('Error:', response.error);
+          console.error('Error:', stripTerminalEscapes(String(response.error)));
         }
 
         const versionWarning = await versionWarningPromise;

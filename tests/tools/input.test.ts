@@ -5,15 +5,14 @@
  */
 
 import assert from 'node:assert';
-import fs from 'node:fs/promises';
-import path from 'node:path';
 import {describe, it} from 'node:test';
 
 import sinon from 'sinon';
 
-import type {ParsedArguments} from '../../src/config/mcp-options.js';
 import {McpResponse} from '../../src/McpResponse.js';
 import {TextSnapshot} from '../../src/TextSnapshot.js';
+import {zod} from '../../src/third_party/index.js';
+import {TimeoutError} from '../../src/third_party/browser.js';
 import {
   click,
   hover,
@@ -25,15 +24,26 @@ import {
   clickAt,
   typeText,
 } from '../../src/tools/input.js';
+import {
+  createHandlerMocks,
+  createMockDialog,
+  createMockElementHandle,
+  createMockServerConfig,
+} from '../mocks.js';
 import {serverHooks} from '../server.js';
-import {html, withMcpContext, getTextContent} from '../utils.js';
+import {
+  createTempFile,
+  html,
+  withMcpContext,
+  getTextContent,
+} from '../utils.js';
 
 describe('input', () => {
   const server = serverHooks();
 
   describe('click', () => {
     it('clicks', async () => {
-      await withMcpContext(async (response, context) => {
+      await withMcpContext(async (response, context, args) => {
         const page = context.getSelectedMcpPage().pptrPage;
         await page.setContent(
           html`<button onclick="this.innerText = 'clicked';">test</button>`,
@@ -41,7 +51,7 @@ describe('input', () => {
         context.getSelectedMcpPage().textSnapshot = await TextSnapshot.create(
           context.getSelectedMcpPage(),
         );
-        await click.handler(
+        await click(args).handler(
           {
             params: {
               uid: '1_1',
@@ -60,7 +70,7 @@ describe('input', () => {
       });
     });
     it('double clicks', async () => {
-      await withMcpContext(async (response, context) => {
+      await withMcpContext(async (response, context, args) => {
         const page = context.getSelectedMcpPage().pptrPage;
         await page.setContent(
           html`<button ondblclick="this.innerText = 'dblclicked';"
@@ -70,7 +80,7 @@ describe('input', () => {
         context.getSelectedMcpPage().textSnapshot = await TextSnapshot.create(
           context.getSelectedMcpPage(),
         );
-        await click.handler(
+        await click(args).handler(
           {
             params: {
               uid: '1_1',
@@ -101,13 +111,13 @@ describe('input', () => {
         res.end();
       });
 
-      await withMcpContext(async (response, context) => {
+      await withMcpContext(async (response, context, args) => {
         const page = context.getSelectedMcpPage().pptrPage;
         await page.goto(server.getRoute('/link'));
         context.getSelectedMcpPage().textSnapshot = await TextSnapshot.create(
           context.getSelectedMcpPage(),
         );
-        const clickPromise = click.handler(
+        const clickPromise = click(args).handler(
           {
             params: {
               uid: '1_1',
@@ -138,13 +148,13 @@ describe('input', () => {
       );
       server.addHtmlRoute('/after-click', html`<main>arrived</main>`);
 
-      await withMcpContext(async (response, context) => {
+      await withMcpContext(async (response, context, args) => {
         const page = context.getSelectedMcpPage().pptrPage;
         await page.goto(server.getRoute('/start'));
         context.getSelectedMcpPage().textSnapshot = await TextSnapshot.create(
           context.getSelectedMcpPage(),
         );
-        await click.handler(
+        await click(args).handler(
           {
             params: {
               uid: '1_2',
@@ -165,7 +175,7 @@ describe('input', () => {
     });
 
     it('does not report navigation when click does not navigate', async () => {
-      await withMcpContext(async (response, context) => {
+      await withMcpContext(async (response, context, args) => {
         const page = context.getSelectedMcpPage().pptrPage;
         await page.setContent(
           html`<button onclick="this.innerText = 'clicked';">test</button>`,
@@ -173,7 +183,7 @@ describe('input', () => {
         context.getSelectedMcpPage().textSnapshot = await TextSnapshot.create(
           context.getSelectedMcpPage(),
         );
-        await click.handler(
+        await click(args).handler(
           {
             params: {
               uid: '1_1',
@@ -207,13 +217,13 @@ describe('input', () => {
           </script>
         `,
       );
-      await withMcpContext(async (response, context) => {
+      await withMcpContext(async (response, context, args) => {
         const page = context.getSelectedMcpPage().pptrPage;
         await page.goto(server.getRoute('/unstable'));
         context.getSelectedMcpPage().textSnapshot = await TextSnapshot.create(
           context.getSelectedMcpPage(),
         );
-        const handlerResolveTime = await click
+        const handlerResolveTime = await click(args)
           .handler(
             {
               params: {
@@ -235,62 +245,70 @@ describe('input', () => {
     });
 
     it('does not include snapshot by default', async () => {
-      await withMcpContext(async (response, context) => {
-        const page = context.getSelectedMcpPage().pptrPage;
-        await page.setContent(
-          html`<button onclick="this.innerText = 'clicked';">test</button>`,
-        );
-        context.getSelectedMcpPage().textSnapshot = await TextSnapshot.create(
-          context.getSelectedMcpPage(),
-        );
-        await click.handler(
-          {
-            params: {
-              uid: '1_1',
-            },
-            page: context.getSelectedMcpPage(),
+      const {page, context, response, args} = createHandlerMocks();
+      const {handle, locator} = createMockElementHandle();
+      page.getElementByUid.resolves(handle);
+
+      await click(args).handler(
+        {
+          params: {
+            uid: '1_1',
           },
-          response,
-          context,
-        );
-        assert.strictEqual(
-          response.responseLines[0],
-          'Successfully clicked on the element',
-        );
-        assert.strictEqual(response.snapshotParams, undefined);
-      });
+          page,
+        },
+        response,
+        context,
+      );
+
+      sinon.assert.calledOnceWithExactly(page.getElementByUid, '1_1');
+      sinon.assert.calledOnceWithMatch(
+        locator.click,
+        sinon.match({
+          count: 1,
+          signal: sinon.match.instanceOf(AbortSignal),
+        }),
+      );
+      sinon.assert.calledOnceWithExactly(
+        response.appendResponseLine,
+        'Successfully clicked on the element',
+      );
+      sinon.assert.notCalled(response.includeSnapshot);
     });
 
     it('includes snapshot if includeSnapshot is true', async () => {
-      await withMcpContext(async (response, context) => {
-        const page = context.getSelectedMcpPage().pptrPage;
-        await page.setContent(
-          html`<button onclick="this.innerText = 'clicked';">test</button>`,
-        );
-        context.getSelectedMcpPage().textSnapshot = await TextSnapshot.create(
-          context.getSelectedMcpPage(),
-        );
-        await click.handler(
-          {
-            params: {
-              uid: '1_1',
-              includeSnapshot: true,
-            },
-            page: context.getSelectedMcpPage(),
+      const {page, context, response, args} = createHandlerMocks();
+      const {handle, locator} = createMockElementHandle();
+      page.getElementByUid.resolves(handle);
+
+      await click(args).handler(
+        {
+          params: {
+            uid: '1_1',
+            includeSnapshot: true,
           },
-          response,
-          context,
-        );
-        assert.strictEqual(
-          response.responseLines[0],
-          'Successfully clicked on the element',
-        );
-        assert.notStrictEqual(response.snapshotParams, undefined);
-      });
+          page,
+        },
+        response,
+        context,
+      );
+
+      sinon.assert.calledOnceWithExactly(page.getElementByUid, '1_1');
+      sinon.assert.calledOnceWithMatch(
+        locator.click,
+        sinon.match({
+          count: 1,
+          signal: sinon.match.instanceOf(AbortSignal),
+        }),
+      );
+      sinon.assert.calledOnceWithExactly(
+        response.appendResponseLine,
+        'Successfully clicked on the element',
+      );
+      sinon.assert.calledOnce(response.includeSnapshot);
     });
 
     it('selects a collapsed native select option by option uid', async () => {
-      await withMcpContext(async (response, context) => {
+      await withMcpContext(async (response, context, args) => {
         const page = context.getSelectedMcpPage().pptrPage;
         await page.setContent(
           html`<select onchange="document.body.dataset.selected = this.value">
@@ -305,7 +323,7 @@ describe('input', () => {
         );
         assert.ok(optionNode);
 
-        await click.handler(
+        await click(args).handler(
           {
             params: {
               uid: optionNode.id,
@@ -337,7 +355,7 @@ describe('input', () => {
     });
 
     it('selects a collapsed native optgroup option by option uid', async () => {
-      await withMcpContext(async (response, context) => {
+      await withMcpContext(async (response, context, args) => {
         const page = context.getSelectedMcpPage().pptrPage;
         await page.setContent(
           html`<select onchange="document.body.dataset.selected = this.value">
@@ -354,7 +372,7 @@ describe('input', () => {
         );
         assert.ok(optionNode);
 
-        await click.handler(
+        await click(args).handler(
           {
             params: {
               uid: optionNode.id,
@@ -386,7 +404,7 @@ describe('input', () => {
     });
 
     it('clicks custom ARIA option elements through the normal click path', async () => {
-      await withMcpContext(async (response, context) => {
+      await withMcpContext(async (response, context, args) => {
         const page = context.getSelectedMcpPage().pptrPage;
         await page.setContent(
           html`<div role="listbox">
@@ -406,7 +424,7 @@ describe('input', () => {
         );
         assert.ok(optionNode);
 
-        await click.handler(
+        await click(args).handler(
           {
             params: {
               uid: optionNode.id,
@@ -427,114 +445,253 @@ describe('input', () => {
         );
       });
     });
+
+    it('does not fail when the click opens a dialog', async () => {
+      const {page, context, response, args} = createHandlerMocks();
+      const {handle, locator} = createMockElementHandle();
+      page.getElementByUid.resolves(handle);
+      locator.click.rejects(new Error('Timed out'));
+      page.getDialog.returns(createMockDialog({message: 'Are you sure?'}));
+
+      await click(args).handler(
+        {
+          params: {
+            uid: '1_1',
+            includeSnapshot: true,
+          },
+          page,
+        },
+        response,
+        context,
+      );
+
+      sinon.assert.calledOnceWithExactly(
+        response.appendResponseLine,
+        'The element was clicked and it opened a dialog.',
+      );
+      sinon.assert.notCalled(response.includeSnapshot);
+    });
+
+    it('does not fail when the double click opens a dialog', async () => {
+      const {page, context, response, args} = createHandlerMocks();
+      const {handle, locator} = createMockElementHandle();
+      page.getElementByUid.resolves(handle);
+      locator.click.rejects(new Error('Timed out'));
+      page.getDialog.returns(createMockDialog({message: 'Are you sure?'}));
+
+      await click(args).handler(
+        {
+          params: {
+            uid: '1_1',
+            dblClick: true,
+            includeSnapshot: true,
+          },
+          page,
+        },
+        response,
+        context,
+      );
+
+      sinon.assert.calledOnceWithExactly(
+        response.appendResponseLine,
+        'The element was double clicked and it opened a dialog.',
+      );
+      sinon.assert.notCalled(response.includeSnapshot);
+    });
   });
 
   describe('hover', () => {
     it('hovers', async () => {
-      await withMcpContext(async (response, context) => {
-        const page = context.getSelectedMcpPage().pptrPage;
-        await page.setContent(
-          html`<button onmouseover="this.innerText = 'hovered';">test</button>`,
-        );
-        context.getSelectedMcpPage().textSnapshot = await TextSnapshot.create(
-          context.getSelectedMcpPage(),
-        );
-        await hover.handler(
-          {
-            params: {
-              uid: '1_1',
-            },
-            page: context.getSelectedMcpPage(),
+      const {page, context, response, args} = createHandlerMocks();
+      const {handle, locator} = createMockElementHandle();
+      page.getElementByUid.resolves(handle);
+
+      await hover(args).handler(
+        {
+          params: {
+            uid: '1_1',
           },
-          response,
-          context,
-        );
-        assert.strictEqual(
-          response.responseLines[0],
-          'Successfully hovered over the element',
-        );
-        assert.ok(response.includeSnapshot);
-        assert.ok(await page.$('text/hovered'));
-      });
+          page,
+        },
+        response,
+        context,
+      );
+
+      sinon.assert.calledOnceWithExactly(page.getElementByUid, '1_1');
+      sinon.assert.calledOnceWithMatch(
+        locator.hover,
+        sinon.match({
+          signal: sinon.match.instanceOf(AbortSignal),
+        }),
+      );
+      sinon.assert.calledOnceWithExactly(
+        response.appendResponseLine,
+        'Successfully hovered over the element',
+      );
+      sinon.assert.notCalled(response.includeSnapshot);
+    });
+
+    it('includes snapshot if includeSnapshot is true', async () => {
+      const {page, context, response, args} = createHandlerMocks();
+      const {handle, locator} = createMockElementHandle();
+      page.getElementByUid.resolves(handle);
+
+      await hover(args).handler(
+        {
+          params: {
+            uid: '1_1',
+            includeSnapshot: true,
+          },
+          page,
+        },
+        response,
+        context,
+      );
+
+      sinon.assert.calledOnceWithExactly(page.getElementByUid, '1_1');
+      sinon.assert.calledOnceWithMatch(
+        locator.hover,
+        sinon.match({
+          signal: sinon.match.instanceOf(AbortSignal),
+        }),
+      );
+      sinon.assert.calledOnceWithExactly(
+        response.appendResponseLine,
+        'Successfully hovered over the element',
+      );
+      sinon.assert.calledOnce(response.includeSnapshot);
+    });
+
+    it('does not fail when the hover opens a dialog', async () => {
+      const {page, context, response, args} = createHandlerMocks();
+      const {handle, locator} = createMockElementHandle();
+      page.getElementByUid.resolves(handle);
+      locator.hover.rejects(new Error('Timed out'));
+      page.getDialog.returns(createMockDialog({message: 'Hovered!'}));
+
+      await hover(args).handler(
+        {
+          params: {
+            uid: '1_1',
+            includeSnapshot: true,
+          },
+          page,
+        },
+        response,
+        context,
+      );
+
+      sinon.assert.calledOnceWithExactly(
+        response.appendResponseLine,
+        'The element was hovered and it opened a dialog.',
+      );
+      sinon.assert.notCalled(response.includeSnapshot);
     });
   });
 
   describe('click_at', () => {
     it('clicks at coordinates', async () => {
-      await withMcpContext(async (response, context) => {
-        const page = context.getSelectedMcpPage().pptrPage;
-        await page.setContent(
-          html`<div
-            style="width: 100px; height: 100px; background: red;"
-            onclick="this.innerText = 'clicked'"
-          ></div>`,
-        );
-        context.getSelectedMcpPage().textSnapshot = await TextSnapshot.create(
-          context.getSelectedMcpPage(),
-        );
-        await clickAt.handler(
-          {
-            params: {
-              x: 50,
-              y: 50,
-            },
-            page: context.getSelectedMcpPage(),
+      const {page, context, response, args} = createHandlerMocks();
+      await clickAt(args).handler(
+        {
+          params: {
+            x: 50,
+            y: 50,
           },
-          response,
-          context,
-        );
-        assert.strictEqual(
-          response.responseLines[0],
-          'Successfully clicked at the coordinates',
-        );
-        assert.ok(response.includeSnapshot);
-        assert.ok(await page.$('text/clicked'));
+          page,
+        },
+        response,
+        context,
+      );
+      sinon.assert.calledOnceWithExactly(page.pptrPage.mouse.click, 50, 50, {
+        count: 1,
       });
+      sinon.assert.calledOnceWithExactly(
+        response.appendResponseLine,
+        'Successfully clicked at the coordinates',
+      );
+      sinon.assert.notCalled(response.includeSnapshot);
     });
 
     it('double clicks at coordinates', async () => {
-      await withMcpContext(async (response, context) => {
-        const page = context.getSelectedMcpPage().pptrPage;
-        await page.setContent(
-          html`<div
-            style="width: 100px; height: 100px; background: red;"
-            ondblclick="this.innerText = 'dblclicked'"
-          ></div>`,
-        );
-        context.getSelectedMcpPage().textSnapshot = await TextSnapshot.create(
-          context.getSelectedMcpPage(),
-        );
-        await clickAt.handler(
-          {
-            params: {
-              x: 50,
-              y: 50,
-              dblClick: true,
-            },
-            page: context.getSelectedMcpPage(),
+      const {page, context, response, args} = createHandlerMocks();
+      await clickAt(args).handler(
+        {
+          params: {
+            x: 50,
+            y: 50,
+            dblClick: true,
           },
+          page,
+        },
+        response,
+        context,
+      );
+      sinon.assert.calledOnceWithExactly(page.pptrPage.mouse.click, 50, 50, {
+        count: 2,
+      });
+      sinon.assert.calledOnceWithExactly(
+        response.appendResponseLine,
+        'Successfully double clicked at the coordinates',
+      );
+      sinon.assert.notCalled(response.includeSnapshot);
+    });
+
+    it('includes snapshot if includeSnapshot is true', async () => {
+      const {page, context, response, args} = createHandlerMocks();
+      await clickAt(args).handler(
+        {
+          params: {
+            x: 50,
+            y: 50,
+            includeSnapshot: true,
+          },
+          page,
+        },
+        response,
+        context,
+      );
+      sinon.assert.calledOnceWithExactly(page.pptrPage.mouse.click, 50, 50, {
+        count: 1,
+      });
+      sinon.assert.calledOnce(response.includeSnapshot);
+    });
+
+    it('returns when the click opens a dialog', async () => {
+      await withMcpContext(async (response, context, args) => {
+        const page = context.getSelectedMcpPage();
+        await page.pptrPage.setContent(
+          html`<button
+            style="position: fixed; left: 0; top: 0; width: 100px; height: 100px;"
+            onclick="alert('clicked')"
+            >alert</button
+          >`,
+        );
+
+        await clickAt(args).handler(
+          {params: {x: 50, y: 50}, page},
           response,
           context,
         );
-        assert.strictEqual(
-          response.responseLines[0],
-          'Successfully double clicked at the coordinates',
-        );
-        assert.ok(response.includeSnapshot);
-        assert.ok(await page.$('text/dblclicked'));
+
+        assert.deepStrictEqual(response.responseLines, [
+          'The click at the coordinates opened a dialog.',
+        ]);
+        assert.strictEqual(page.getDialog()?.message(), 'clicked');
+        await page.getDialog()?.dismiss();
       });
     });
   });
 
   describe('fill', () => {
     it('fills out an input', async () => {
-      await withMcpContext(async (response, context) => {
+      await withMcpContext(async (response, context, args) => {
         const page = context.getSelectedMcpPage().pptrPage;
         await page.setContent(html`<input />`);
         context.getSelectedMcpPage().textSnapshot = await TextSnapshot.create(
           context.getSelectedMcpPage(),
         );
-        await fill.handler(
+        await fill(args).handler(
           {
             params: {
               uid: '1_1',
@@ -555,7 +712,7 @@ describe('input', () => {
     });
 
     it('fills out a select by text', async () => {
-      await withMcpContext(async (response, context) => {
+      await withMcpContext(async (response, context, args) => {
         const page = context.getSelectedMcpPage().pptrPage;
         await page.setContent(
           html`<select
@@ -566,7 +723,7 @@ describe('input', () => {
         context.getSelectedMcpPage().textSnapshot = await TextSnapshot.create(
           context.getSelectedMcpPage(),
         );
-        await fill.handler(
+        await fill(args).handler(
           {
             params: {
               uid: '1_1',
@@ -589,8 +746,42 @@ describe('input', () => {
       });
     });
 
+    it('reports why filling out a select failed', async () => {
+      await withMcpContext(async (response, context, args) => {
+        const page = context.getSelectedMcpPage().pptrPage;
+        await page.setContent(
+          html`<select
+            ><option value="v1">one</option
+            ><option value="v2">two</option></select
+          >`,
+        );
+        context.getSelectedMcpPage().textSnapshot = await TextSnapshot.create(
+          context.getSelectedMcpPage(),
+        );
+        await assert.rejects(
+          () =>
+            fill(args).handler(
+              {
+                params: {
+                  // Options are matched by their text, not their value.
+                  uid: '1_1',
+                  value: 'v2',
+                },
+                page: context.getSelectedMcpPage(),
+              },
+              response,
+              context,
+            ),
+          {
+            message:
+              'Failed to interact with the element with uid 1_1. Could not find option with text "v2"',
+          },
+        );
+      });
+    });
+
     it('fills out a select option with an empty value by text', async () => {
-      await withMcpContext(async (response, context) => {
+      await withMcpContext(async (response, context, args) => {
         const page = context.getSelectedMcpPage().pptrPage;
         await page.setContent(
           html`<select
@@ -605,7 +796,7 @@ describe('input', () => {
         context.getSelectedMcpPage().textSnapshot = await TextSnapshot.create(
           context.getSelectedMcpPage(),
         );
-        await fill.handler(
+        await fill(args).handler(
           {
             params: {
               uid: '1_1',
@@ -628,13 +819,13 @@ describe('input', () => {
     });
 
     it('fills out a textarea marked as combobox', async () => {
-      await withMcpContext(async (response, context) => {
+      await withMcpContext(async (response, context, args) => {
         const page = context.getSelectedMcpPage().pptrPage;
         await page.setContent(html`<textarea role="combobox"></textarea>`);
         context.getSelectedMcpPage().textSnapshot = await TextSnapshot.create(
           context.getSelectedMcpPage(),
         );
-        await fill.handler(
+        await fill(args).handler(
           {
             params: {
               uid: '1_1',
@@ -659,14 +850,14 @@ describe('input', () => {
     });
 
     it('fills out a textarea with long text', async () => {
-      await withMcpContext(async (response, context) => {
+      await withMcpContext(async (response, context, args) => {
         const page = context.getSelectedMcpPage().pptrPage;
         await page.setContent(html`<textarea></textarea>`);
         context.getSelectedMcpPage().textSnapshot = await TextSnapshot.create(
           context.getSelectedMcpPage(),
         );
         page.setDefaultTimeout(1000);
-        await fill.handler(
+        await fill(args).handler(
           {
             params: {
               uid: '1_1',
@@ -693,14 +884,14 @@ describe('input', () => {
     });
 
     it('types text', async () => {
-      await withMcpContext(async (response, context) => {
+      await withMcpContext(async (response, context, args) => {
         const page = context.getSelectedMcpPage().pptrPage;
         await page.setContent(html`<textarea></textarea>`);
         await page.click('textarea');
         context.getSelectedMcpPage().textSnapshot = await TextSnapshot.create(
           context.getSelectedMcpPage(),
         );
-        await typeText.handler(
+        await typeText(args).handler(
           {
             params: {
               text: 'test',
@@ -721,14 +912,14 @@ describe('input', () => {
     });
 
     it('types text with submit key', async () => {
-      await withMcpContext(async (response, context) => {
+      await withMcpContext(async (response, context, args) => {
         const page = context.getSelectedMcpPage().pptrPage;
         await page.setContent(html`<textarea></textarea>`);
         await page.click('textarea');
         context.getSelectedMcpPage().textSnapshot = await TextSnapshot.create(
           context.getSelectedMcpPage(),
         );
-        await typeText.handler(
+        await typeText(args).handler(
           {
             params: {
               text: 'test',
@@ -759,34 +950,32 @@ describe('input', () => {
       });
     });
 
-    it('errors on invalid submit key', async () => {
-      await withMcpContext(async (response, context) => {
-        const page = context.getSelectedMcpPage().pptrPage;
-        await page.setContent(html`<textarea></textarea>`);
-        await page.click('textarea');
-        context.getSelectedMcpPage().textSnapshot = await TextSnapshot.create(
-          context.getSelectedMcpPage(),
+    it('returns when typing opens a dialog', async () => {
+      await withMcpContext(async (response, context, args) => {
+        const page = context.getSelectedMcpPage();
+        await page.pptrPage.setContent(
+          html`<input
+            onkeydown="if (event.key === 'Enter') alert('submitted')"
+          />`,
         );
-        try {
-          await typeText.handler(
-            {
-              params: {
-                text: 'test',
-                submitKey: 'XXX',
-              },
-              page: context.getSelectedMcpPage(),
-            },
-            response,
-            context,
-          );
-        } catch (err) {
-          assert.strictEqual(err.message, 'Unknown key: "XXX"');
-        }
+        await page.pptrPage.focus('input');
+
+        await typeText(args).handler(
+          {params: {text: 'test', submitKey: 'Enter'}, page},
+          response,
+          context,
+        );
+
+        assert.deepStrictEqual(response.responseLines, [
+          'Typing text "test + Enter" opened a dialog.',
+        ]);
+        assert.strictEqual(page.getDialog()?.message(), 'submitted');
+        await page.getDialog()?.dismiss();
       });
     });
 
     it('reproduction: fill isolation', async () => {
-      await withMcpContext(async (_response, context) => {
+      await withMcpContext(async (_response, context, args) => {
         const page = context.getSelectedMcpPage().pptrPage;
         await page.setContent(
           html`<form>
@@ -805,8 +994,8 @@ describe('input', () => {
         );
 
         // Fill email
-        const response1 = new McpResponse({} as ParsedArguments);
-        await fill.handler(
+        const response1 = new McpResponse(createMockServerConfig(args));
+        await fill(args).handler(
           {
             params: {
               uid: '1_2', // email input
@@ -823,8 +1012,8 @@ describe('input', () => {
         );
 
         // Fill password
-        const response2 = new McpResponse({} as ParsedArguments);
-        await fill.handler(
+        const response2 = new McpResponse(createMockServerConfig(args));
+        await fill(args).handler(
           {
             params: {
               uid: '1_3', // password input
@@ -863,7 +1052,7 @@ describe('input', () => {
     });
 
     it('toggles checkboxes', async () => {
-      await withMcpContext(async (response, context) => {
+      await withMcpContext(async (response, context, args) => {
         const page = context.getSelectedMcpPage().pptrPage;
         await page.setContent(
           html`<input
@@ -876,7 +1065,7 @@ describe('input', () => {
         );
 
         // Check it
-        await fill.handler(
+        await fill(args).handler(
           {
             params: {
               uid: '1_1',
@@ -900,7 +1089,7 @@ describe('input', () => {
         assert.strictEqual(isChecked, true);
 
         // Uncheck it
-        await fill.handler(
+        await fill(args).handler(
           {
             params: {
               uid: '1_1',
@@ -908,7 +1097,7 @@ describe('input', () => {
             },
             page: context.getSelectedMcpPage(),
           },
-          new McpResponse({} as ParsedArguments),
+          new McpResponse(createMockServerConfig(args)),
           context,
         );
 
@@ -921,7 +1110,7 @@ describe('input', () => {
     });
 
     it('toggles switches', async () => {
-      await withMcpContext(async (response, context) => {
+      await withMcpContext(async (response, context, args) => {
         const page = context.getSelectedMcpPage().pptrPage;
         await page.setContent(html`
           <div
@@ -939,7 +1128,7 @@ describe('input', () => {
         );
 
         // Turn it on
-        await fill.handler(
+        await fill(args).handler(
           {
             params: {
               uid: '1_1',
@@ -958,7 +1147,7 @@ describe('input', () => {
         assert.strictEqual(swChecked, true);
 
         // Turn it off
-        await fill.handler(
+        await fill(args).handler(
           {
             params: {
               uid: '1_1',
@@ -966,7 +1155,7 @@ describe('input', () => {
             },
             page: context.getSelectedMcpPage(),
           },
-          new McpResponse({} as ParsedArguments),
+          new McpResponse(createMockServerConfig(args)),
           context,
         );
 
@@ -979,7 +1168,7 @@ describe('input', () => {
     });
 
     it('selects radio buttons', async () => {
-      await withMcpContext(async (response, context) => {
+      await withMcpContext(async (response, context, args) => {
         const page = context.getSelectedMcpPage().pptrPage;
         await page.setContent(html`
           <input
@@ -1011,7 +1200,7 @@ describe('input', () => {
         assert.strictEqual(r2Checked, false);
 
         // Fill second radio with true
-        await fill.handler(
+        await fill(args).handler(
           {
             params: {
               uid: '1_2',
@@ -1035,11 +1224,73 @@ describe('input', () => {
         assert.strictEqual(r2Checked, true);
       });
     });
+
+    it('reports failure when the locator rejects a fill', async () => {
+      const {page, context, response, args} = createHandlerMocks();
+      const {handle, locator} = createMockElementHandle();
+      page.getElementByUid.resolves(handle);
+      page.pptrPage.getDefaultTimeout.returns(5000);
+      locator.fill.rejects(new TimeoutError('Timed out'));
+
+      await assert.rejects(
+        fill(args).handler(
+          {
+            params: {uid: '1_1', value: 'changed', includeSnapshot: true},
+            page,
+          },
+          response,
+          context,
+        ),
+        {
+          message:
+            'Failed to interact with the element with uid 1_1. ' +
+            'The element did not become interactive within the configured timeout.',
+        },
+      );
+
+      sinon.assert.calledOnceWithExactly(locator.setTimeout, 5070);
+      sinon.assert.calledOnceWithMatch(
+        locator.fill,
+        'changed',
+        sinon.match({signal: sinon.match.instanceOf(AbortSignal)}),
+      );
+      sinon.assert.notCalled(response.appendResponseLine);
+      sinon.assert.notCalled(response.attachWaitForResult);
+      sinon.assert.notCalled(response.includeSnapshot);
+    });
+
+    it('does not fail when filling opens a dialog', async () => {
+      const {page, context, response, args} = createHandlerMocks();
+      const {handle, locator} = createMockElementHandle();
+      page.getElementByUid.resolves(handle);
+      page.pptrPage.getDefaultTimeout.returns(5000);
+      locator.fill.rejects(new Error('Timed out'));
+      page.getDialog.returns(createMockDialog({message: 'Invalid input'}));
+
+      await fill(args).handler(
+        {
+          params: {
+            uid: '1_1',
+            value: 'test',
+            includeSnapshot: true,
+          },
+          page,
+        },
+        response,
+        context,
+      );
+
+      sinon.assert.calledOnceWithExactly(
+        response.appendResponseLine,
+        'The element was filled out and it opened a dialog.',
+      );
+      sinon.assert.notCalled(response.includeSnapshot);
+    });
   });
 
   describe('drags', () => {
     it('drags one element onto another', async () => {
-      await withMcpContext(async (response, context) => {
+      await withMcpContext(async (response, context, args) => {
         const page = context.getSelectedMcpPage().pptrPage;
         await page.setContent(
           html`<div
@@ -1073,7 +1324,7 @@ describe('input', () => {
         context.getSelectedMcpPage().textSnapshot = await TextSnapshot.create(
           context.getSelectedMcpPage(),
         );
-        await drag.handler(
+        await drag(args).handler(
           {
             params: {
               from_uid: '1_1',
@@ -1092,11 +1343,119 @@ describe('input', () => {
         assert.ok(await page.$('text/dropped'));
       });
     });
+
+    it('returns when the drop opens a dialog', async () => {
+      await withMcpContext(async (response, context, args) => {
+        const page = context.getSelectedMcpPage();
+        await page.pptrPage.setContent(
+          html`<div
+              role="button"
+              draggable="true"
+              >drag me</div
+            >
+            <div
+              aria-label="drop"
+              style="width: 100px; height: 100px; border: 1px solid black;"
+              ondragover="event.preventDefault();"
+              ondrop="event.preventDefault(); alert('dropped');"
+            ></div>`,
+        );
+        page.textSnapshot = await TextSnapshot.create(page);
+
+        await drag(args).handler(
+          {params: {from_uid: '1_1', to_uid: '1_2'}, page},
+          response,
+          context,
+        );
+
+        assert.deepStrictEqual(response.responseLines, [
+          'The element was dragged and it opened a dialog.',
+        ]);
+        assert.strictEqual(page.getDialog()?.message(), 'dropped');
+        await page.getDialog()?.dismiss();
+      });
+    });
+
+    it('calls drag and drop on the element handles and includes snapshot', async () => {
+      const {page, context, response, args} = createHandlerMocks();
+      const fromHandle = createMockElementHandle().handle;
+      const toHandle = createMockElementHandle().handle;
+      page.getElementByUid.withArgs('1_1').resolves(fromHandle);
+      page.getElementByUid.withArgs('1_2').resolves(toHandle);
+
+      await drag(args).handler(
+        {
+          params: {
+            from_uid: '1_1',
+            to_uid: '1_2',
+            includeSnapshot: true,
+          },
+          page,
+        },
+        response,
+        context,
+      );
+
+      sinon.assert.calledTwice(page.getElementByUid);
+      sinon.assert.calledWithExactly(page.getElementByUid.firstCall, '1_1');
+      sinon.assert.calledWithExactly(page.getElementByUid.secondCall, '1_2');
+      sinon.assert.calledOnceWithExactly(fromHandle.drag, toHandle);
+      sinon.assert.calledOnceWithMatch(
+        toHandle.drop,
+        sinon.match.same(fromHandle),
+      );
+      sinon.assert.calledOnceWithExactly(
+        response.appendResponseLine,
+        'Successfully dragged an element',
+      );
+      sinon.assert.calledOnce(response.includeSnapshot);
+    });
   });
 
   describe('fill form', () => {
+    it('stops when the locator rejects a form value', async () => {
+      const {page, context, response, args} = createHandlerMocks();
+      const {handle, locator} = createMockElementHandle();
+      page.getElementByUid.resolves(handle);
+      page.pptrPage.getDefaultTimeout.returns(5000);
+      locator.fill.rejects(new TimeoutError('Timed out'));
+
+      await assert.rejects(
+        fillForm(args).handler(
+          {
+            params: {
+              elements: [
+                {uid: '1_1', value: 'abc'},
+                {uid: '1_2', value: 'next'},
+              ],
+              includeSnapshot: true,
+            },
+            page,
+          },
+          response,
+          context,
+        ),
+        {
+          message:
+            'Failed to interact with the element with uid 1_1. ' +
+            'The element did not become interactive within the configured timeout.',
+        },
+      );
+
+      sinon.assert.calledOnceWithExactly(page.getElementByUid, '1_1');
+      sinon.assert.calledOnceWithExactly(locator.setTimeout, 5030);
+      sinon.assert.calledOnceWithMatch(
+        locator.fill,
+        'abc',
+        sinon.match({signal: sinon.match.instanceOf(AbortSignal)}),
+      );
+      sinon.assert.notCalled(response.appendResponseLine);
+      sinon.assert.notCalled(response.attachWaitForResult);
+      sinon.assert.notCalled(response.includeSnapshot);
+    });
+
     it('successfully fills out the form', async () => {
-      await withMcpContext(async (response, context) => {
+      await withMcpContext(async (response, context, args) => {
         const page = context.getSelectedMcpPage().pptrPage;
         await page.setContent(
           html`<form>
@@ -1119,7 +1478,7 @@ describe('input', () => {
         context.getSelectedMcpPage().textSnapshot = await TextSnapshot.create(
           context.getSelectedMcpPage(),
         );
-        await fillForm.handler(
+        await fillForm(args).handler(
           {
             params: {
               elements: [
@@ -1158,7 +1517,7 @@ describe('input', () => {
     });
 
     it('fill_form handles checkboxes', async () => {
-      await withMcpContext(async (response, context) => {
+      await withMcpContext(async (response, context, args) => {
         const page = context.getSelectedMcpPage().pptrPage;
         await page.setContent(
           html`<input
@@ -1172,7 +1531,7 @@ describe('input', () => {
         context.getSelectedMcpPage().textSnapshot = await TextSnapshot.create(
           context.getSelectedMcpPage(),
         );
-        await fillForm.handler(
+        await fillForm(args).handler(
           {
             params: {
               elements: [
@@ -1207,14 +1566,134 @@ describe('input', () => {
         );
       });
     });
+
+    it('stops filling remaining elements when an element opens a dialog', async () => {
+      const {page, context, response, args} = createHandlerMocks();
+      const {handle, locator} = createMockElementHandle();
+      page.getElementByUid.resolves(handle);
+      page.pptrPage.getDefaultTimeout.returns(5000);
+      locator.fill.rejects(new Error('Timed out'));
+      page.getDialog.returns(createMockDialog({message: 'Confirm input'}));
+
+      await fillForm(args).handler(
+        {
+          params: {
+            elements: [
+              {
+                uid: '1_1',
+                value: 'first',
+              },
+              {
+                uid: '1_2',
+                value: 'second',
+              },
+            ],
+            includeSnapshot: true,
+          },
+          page,
+        },
+        response,
+        context,
+      );
+
+      sinon.assert.calledOnce(page.waitForEventsAfterAction);
+      sinon.assert.calledOnceWithExactly(page.getElementByUid, '1_1');
+      sinon.assert.calledOnceWithExactly(
+        response.appendResponseLine,
+        'Filling out the element with uid 1_1 opened a dialog. The remaining elements were not filled out.',
+      );
+      sinon.assert.notCalled(response.attachWaitForResult);
+      sinon.assert.notCalled(response.includeSnapshot);
+    });
+
+    it('does not mention remaining elements when the last element opens a dialog', async () => {
+      const {page, context, response, args} = createHandlerMocks();
+      const {handle, locator} = createMockElementHandle();
+      page.getElementByUid.resolves(handle);
+      page.pptrPage.getDefaultTimeout.returns(5000);
+      locator.fill.onFirstCall().resolves();
+      locator.fill.onSecondCall().rejects(new Error('Timed out'));
+      page.getDialog.returns(createMockDialog({message: 'Confirm input'}));
+
+      await fillForm(args).handler(
+        {
+          params: {
+            elements: [
+              {
+                uid: '1_1',
+                value: 'first',
+              },
+              {
+                uid: '1_2',
+                value: 'second',
+              },
+            ],
+            includeSnapshot: true,
+          },
+          page,
+        },
+        response,
+        context,
+      );
+
+      sinon.assert.calledOnce(page.waitForEventsAfterAction);
+      sinon.assert.calledTwice(page.getElementByUid);
+      sinon.assert.calledOnceWithExactly(
+        response.appendResponseLine,
+        'Filling out the element with uid 1_2 opened a dialog.',
+      );
+      sinon.assert.notCalled(response.attachWaitForResult);
+      sinon.assert.notCalled(response.includeSnapshot);
+    });
+
+    it('stops before advancing to the next element when signal aborts as locator.fill resolves', async () => {
+      const {page, context, response, args} = createHandlerMocks();
+      const {handle, locator} = createMockElementHandle();
+      page.getElementByUid.resolves(handle);
+      page.pptrPage.getDefaultTimeout.returns(5000);
+      page.getDialog.returns(createMockDialog({message: 'Confirm input'}));
+      page.waitForEventsAfterAction.callsFake(async action => {
+        const abortController = new AbortController();
+        locator.fill.callsFake(async () => {
+          abortController.abort(new Error('Action interrupted by a dialog'));
+        });
+        await action(abortController.signal);
+        return {};
+      });
+
+      await fillForm(args).handler(
+        {
+          params: {
+            elements: [
+              {
+                uid: '1_1',
+                value: 'first',
+              },
+              {
+                uid: '1_2',
+                value: 'second',
+              },
+            ],
+          },
+          page,
+        },
+        response,
+        context,
+      );
+
+      sinon.assert.calledOnceWithExactly(page.getElementByUid, '1_1');
+      sinon.assert.calledOnceWithExactly(
+        response.appendResponseLine,
+        'Filling out the element with uid 1_1 opened a dialog. The remaining elements were not filled out.',
+      );
+    });
   });
 
   describe('uploadFile', () => {
     it('uploads a file to a file input', async () => {
-      const testFilePath = path.join(process.cwd(), 'test.txt');
-      await fs.writeFile(testFilePath, 'test file content');
+      using testFile = createTempFile('test file content', 'test.txt');
 
-      await withMcpContext(async (response, context) => {
+      await withMcpContext(async (response, context, args) => {
         const page = context.getSelectedMcpPage().pptrPage;
         await page.setContent(
           html`<form>
@@ -1227,11 +1706,11 @@ describe('input', () => {
         context.getSelectedMcpPage().textSnapshot = await TextSnapshot.create(
           context.getSelectedMcpPage(),
         );
-        await uploadFile.handler(
+        await uploadFile(args).handler(
           {
             params: {
               uid: '1_2',
-              filePaths: [testFilePath],
+              filePaths: [testFile.path],
             },
             page: context.getSelectedMcpPage(),
           },
@@ -1241,20 +1720,16 @@ describe('input', () => {
         assert.ok(response.includeSnapshot);
         assert.strictEqual(
           response.responseLines[0],
-          `File uploaded from ${testFilePath}.`,
+          `File uploaded from ${testFile.path}.`,
         );
       });
-
-      await fs.unlink(testFilePath);
     });
 
     it('uploads multiple files to a file input', async () => {
-      const firstFilePath = path.join(process.cwd(), 'first.txt');
-      const secondFilePath = path.join(process.cwd(), 'second.txt');
-      await fs.writeFile(firstFilePath, 'first file content');
-      await fs.writeFile(secondFilePath, 'second file content');
+      using firstFile = createTempFile('first file content', 'first.txt');
+      using secondFile = createTempFile('second file content', 'second.txt');
 
-      await withMcpContext(async (response, context) => {
+      await withMcpContext(async (response, context, args) => {
         const page = context.getSelectedMcpPage().pptrPage;
         await page.setContent(
           html`<form>
@@ -1268,11 +1743,11 @@ describe('input', () => {
         context.getSelectedMcpPage().textSnapshot = await TextSnapshot.create(
           context.getSelectedMcpPage(),
         );
-        await uploadFile.handler(
+        await uploadFile(args).handler(
           {
             params: {
               uid: '1_2',
-              filePaths: [firstFilePath, secondFilePath],
+              filePaths: [firstFile.path, secondFile.path],
             },
             page: context.getSelectedMcpPage(),
           },
@@ -1281,7 +1756,7 @@ describe('input', () => {
         );
         assert.strictEqual(
           response.responseLines[0],
-          `File uploaded from ${firstFilePath}, ${secondFilePath}.`,
+          `File uploaded from ${firstFile.path}, ${secondFile.path}.`,
         );
         const uploadedFileNames = await page.$eval('#file-input', el => {
           const input = el as HTMLInputElement;
@@ -1289,16 +1764,12 @@ describe('input', () => {
         });
         assert.deepStrictEqual(uploadedFileNames, ['first.txt', 'second.txt']);
       });
-
-      await fs.unlink(firstFilePath);
-      await fs.unlink(secondFilePath);
     });
 
     it('uploads a file when clicking an element opens a file uploader', async () => {
-      const testFilePath = path.join(process.cwd(), 'test.txt');
-      await fs.writeFile(testFilePath, 'test file content');
+      using testFile = createTempFile('test file content', 'test.txt');
 
-      await withMcpContext(async (response, context) => {
+      await withMcpContext(async (response, context, args) => {
         const page = context.getSelectedMcpPage().pptrPage;
         await page.setContent(
           html`<button id="file-chooser-button">Upload file</button>
@@ -1318,11 +1789,11 @@ describe('input', () => {
         context.getSelectedMcpPage().textSnapshot = await TextSnapshot.create(
           context.getSelectedMcpPage(),
         );
-        await uploadFile.handler(
+        await uploadFile(args).handler(
           {
             params: {
               uid: '1_1',
-              filePaths: [testFilePath],
+              filePaths: [testFile.path],
             },
             page: context.getSelectedMcpPage(),
           },
@@ -1332,23 +1803,118 @@ describe('input', () => {
         assert.ok(response.includeSnapshot);
         assert.strictEqual(
           response.responseLines[0],
-          `File uploaded from ${testFilePath}.`,
+          `File uploaded from ${testFile.path}.`,
         );
         const uploadedFileName = await page.$eval('#file-input', el => {
           const input = el as HTMLInputElement;
           return input.files?.[0]?.name;
         });
         assert.strictEqual(uploadedFileName, 'test.txt');
+      });
+    });
 
-        await fs.unlink(testFilePath);
+    it('uploads multiple files when clicking an element opens a multi-file uploader', async () => {
+      using firstFile = createTempFile('first file content', 'first.txt');
+      using secondFile = createTempFile('second file content', 'second.txt');
+
+      await withMcpContext(async (response, context, args) => {
+        const page = context.getSelectedMcpPage().pptrPage;
+        await page.setContent(
+          html`<button id="file-chooser-button">Upload files</button>
+            <input
+              type="file"
+              id="file-input"
+              multiple
+              style="display: none;"
+            />
+            <script>
+              document
+                .getElementById('file-chooser-button')
+                .addEventListener('click', () => {
+                  document.getElementById('file-input').click();
+                });
+            </script>`,
+        );
+        context.getSelectedMcpPage().textSnapshot = await TextSnapshot.create(
+          context.getSelectedMcpPage(),
+        );
+        await uploadFile(args).handler(
+          {
+            params: {
+              uid: '1_1',
+              filePaths: [firstFile.path, secondFile.path],
+            },
+            page: context.getSelectedMcpPage(),
+          },
+          response,
+          context,
+        );
+        assert.strictEqual(
+          response.responseLines[0],
+          `File uploaded from ${firstFile.path}, ${secondFile.path}.`,
+        );
+        const uploadedFileNames = await page.$eval('#file-input', el => {
+          const input = el as HTMLInputElement;
+          return Array.from(input.files ?? []).map(file => file.name);
+        });
+        assert.deepStrictEqual(uploadedFileNames, ['first.txt', 'second.txt']);
+      });
+    });
+
+    it('throws an error if multiple files are uploaded through an element that opens a single-file uploader', async () => {
+      using firstFile = createTempFile('first file content', 'first.txt');
+      using secondFile = createTempFile('second file content', 'second.txt');
+
+      await withMcpContext(async (response, context, args) => {
+        const page = context.getSelectedMcpPage().pptrPage;
+        await page.setContent(
+          html`<button id="file-chooser-button">Upload file</button>
+            <input
+              type="file"
+              id="file-input"
+              style="display: none;"
+            />
+            <script>
+              document
+                .getElementById('file-chooser-button')
+                .addEventListener('click', () => {
+                  document.getElementById('file-input').click();
+                });
+            </script>`,
+        );
+        context.getSelectedMcpPage().textSnapshot = await TextSnapshot.create(
+          context.getSelectedMcpPage(),
+        );
+
+        await assert.rejects(
+          uploadFile(args).handler(
+            {
+              params: {
+                uid: '1_1',
+                filePaths: [firstFile.path, secondFile.path],
+              },
+              page: context.getSelectedMcpPage(),
+            },
+            response,
+            context,
+          ),
+          {
+            message:
+              'Multiple file uploads only work with <input type=file multiple>',
+          },
+        );
+        const uploadedFileCount = await page.$eval('#file-input', el => {
+          const input = el as HTMLInputElement;
+          return input.files?.length ?? 0;
+        });
+        assert.strictEqual(uploadedFileCount, 0);
       });
     });
 
     it('throws an error if the element is not a file input and does not open a file chooser', async () => {
-      const testFilePath = path.join(process.cwd(), 'test.txt');
-      await fs.writeFile(testFilePath, 'test file content');
+      using testFile = createTempFile('test file content', 'test.txt');
 
-      await withMcpContext(async (response, context) => {
+      await withMcpContext(async (response, context, args) => {
         const page = context.getSelectedMcpPage().pptrPage;
         await page.setContent(html`<div>Not a file input</div>`);
         context.getSelectedMcpPage().textSnapshot = await TextSnapshot.create(
@@ -1356,11 +1922,11 @@ describe('input', () => {
         );
 
         await assert.rejects(
-          uploadFile.handler(
+          uploadFile(args).handler(
             {
               params: {
                 uid: '1_1',
-                filePaths: [testFilePath],
+                filePaths: [testFile.path],
               },
               page: context.getSelectedMcpPage(),
             },
@@ -1375,15 +1941,53 @@ describe('input', () => {
 
         assert.strictEqual(response.responseLines.length, 0);
         assert.strictEqual(response.snapshotParams, undefined);
+      });
+    });
 
-        await fs.unlink(testFilePath);
+    it('throws an error without opening a file chooser if multiple files are uploaded to an input without multiple attribute', async () => {
+      using firstFile = createTempFile('first file content', 'first.txt');
+      using secondFile = createTempFile('second file content', 'second.txt');
+
+      await withMcpContext(async (response, context, args) => {
+        const page = context.getSelectedMcpPage().pptrPage;
+        await page.setContent(
+          html`<form>
+            <input
+              type="file"
+              id="file-input"
+            />
+          </form>`,
+        );
+        context.getSelectedMcpPage().textSnapshot = await TextSnapshot.create(
+          context.getSelectedMcpPage(),
+        );
+
+        const waitForFileChooser = sinon.spy(page, 'waitForFileChooser');
+        await assert.rejects(
+          uploadFile(args).handler(
+            {
+              params: {
+                uid: '1_2',
+                filePaths: [firstFile.path, secondFile.path],
+              },
+              page: context.getSelectedMcpPage(),
+            },
+            response,
+            context,
+          ),
+          {
+            message:
+              'Multiple file uploads only work with <input type=file multiple>',
+          },
+        );
+        sinon.assert.notCalled(waitForFileChooser);
       });
     });
   });
 
   describe('press_key', () => {
     it('processes press_key', async () => {
-      await withMcpContext(async (response, context) => {
+      await withMcpContext(async (response, context, args) => {
         const page = context.getSelectedMcpPage().pptrPage;
         await page.setContent(
           html`<script>
@@ -1396,10 +2000,10 @@ describe('input', () => {
           context.getSelectedMcpPage(),
         );
 
-        await pressKey.handler(
+        await pressKey(args).handler(
           {
             params: {
-              key: 'Control+Shift+C',
+              key: ['C', 'Control', 'Shift'],
             },
             page: context.getSelectedMcpPage(),
           },
@@ -1407,6 +2011,10 @@ describe('input', () => {
           context,
         );
 
+        assert.strictEqual(
+          response.responseLines[0],
+          'Successfully pressed key: Control+Shift+C',
+        );
         assert.deepStrictEqual(await page.evaluate('logs'), [
           'dControl',
           'dShift',
@@ -1418,8 +2026,97 @@ describe('input', () => {
       });
     });
 
+    it('returns when the key press opens a dialog', async () => {
+      await withMcpContext(async (response, context, args) => {
+        const page = context.getSelectedMcpPage();
+        await page.pptrPage.setContent(
+          html`<input
+            onkeydown="if (event.key === 'Enter') alert('pressed')"
+            onkeyup="if (event.key === 'Shift') this.dataset.released = 'true'"
+          />`,
+        );
+        await page.pptrPage.focus('input');
+
+        await pressKey(args).handler(
+          {params: {key: ['Enter', 'Shift']}, page},
+          response,
+          context,
+        );
+
+        assert.deepStrictEqual(response.responseLines, [
+          'Pressing the key Shift+Enter opened a dialog.',
+        ]);
+        assert.strictEqual(page.getDialog()?.message(), 'pressed');
+        await page.getDialog()?.dismiss();
+        // The held modifier is still released once the dialog is closed.
+        await page.pptrPage.waitForSelector('input[data-released="true"]');
+      });
+    });
+
+    it('parses valid keys and rejects invalid keys in press_key and type_text schemas', () => {
+      const {args} = createHandlerMocks();
+      const pressKeySchema = zod.object(pressKey(args).schema);
+      assert.deepStrictEqual(
+        pressKeySchema.safeParse({pageId: 1, key: 'Control+Shift+C'}),
+        {
+          success: true,
+          data: {
+            pageId: 1,
+            key: ['C', 'Control', 'Shift'],
+          },
+        },
+      );
+      const invalidPressKey = pressKeySchema.safeParse({
+        pageId: 1,
+        key: 'NotAKey',
+      });
+      assert.strictEqual(invalidPressKey.success, false);
+      assert.match(
+        invalidPressKey.error.issues[0].message,
+        /^NotAKey is invalid\. Valid keys are: /,
+      );
+
+      const typeTextSchema = zod.object(typeText(args).schema);
+      assert.deepStrictEqual(
+        typeTextSchema.safeParse({
+          pageId: 1,
+          text: 'hello',
+          submitKey: 'Enter',
+        }),
+        {
+          success: true,
+          data: {
+            pageId: 1,
+            text: 'hello',
+            submitKey: 'Enter',
+          },
+        },
+      );
+      assert.deepStrictEqual(
+        typeTextSchema.safeParse({pageId: 1, text: 'hello', submitKey: ''}),
+        {
+          success: true,
+          data: {
+            pageId: 1,
+            text: 'hello',
+            submitKey: undefined,
+          },
+        },
+      );
+      const invalidSubmitKey = typeTextSchema.safeParse({
+        pageId: 1,
+        text: 'hello',
+        submitKey: 'NotAKey',
+      });
+      assert.strictEqual(invalidSubmitKey.success, false);
+      assert.match(
+        invalidSubmitKey.error.issues[0].message,
+        /^NotAKey is invalid\. Valid keys are: /,
+      );
+    });
+
     it('releases held modifiers when the main key press fails', async () => {
-      await withMcpContext(async (response, context) => {
+      await withMcpContext(async (response, context, args) => {
         const page = context.getSelectedMcpPage().pptrPage;
         await page.setContent(
           html`<script>
@@ -1434,16 +2131,16 @@ describe('input', () => {
 
         // Simulate the main key press failing mid-sequence (e.g. a CDP
         // hiccup) after the modifiers have already been pressed down.
-        sinon
+        const pressStub = sinon
           .stub(page.keyboard, 'press')
           .throws(new Error('injected press failure'));
 
         try {
           await assert.rejects(
-            pressKey.handler(
+            pressKey(args).handler(
               {
                 params: {
-                  key: 'Control+Shift+C',
+                  key: ['C', 'Control', 'Shift'],
                 },
                 page: context.getSelectedMcpPage(),
               },
@@ -1452,7 +2149,7 @@ describe('input', () => {
             ),
           );
         } finally {
-          sinon.restore();
+          pressStub.restore();
         }
 
         // The modifiers were pressed down; both must be released even though

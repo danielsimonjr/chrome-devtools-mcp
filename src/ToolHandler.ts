@@ -5,31 +5,80 @@
  */
 
 import type {ParsedArguments} from './config/mcp-options.js';
+import type {ReadonlyServerConfig} from './config/ServerConfig.js';
 import type {McpContext} from './McpContext.js';
 import type {McpPage} from './McpPage.js';
-import type {DataFormat} from './McpResponse.js';
-import {McpResponse} from './McpResponse.js';
-import {SlimMcpResponse} from './SlimMcpResponse.js';
+import type {McpResponse, DataFormat} from './McpResponse.js';
 import {ClearcutLogger} from './telemetry/ClearcutLogger.js';
-import {bucketizeLatency, buildContext} from './telemetry/transformation.js';
-import type {CallToolResult} from './third_party/index.js';
-import {zod} from './third_party/index.js';
-import type {ToolCategory} from './tools/categories.js';
-import {labels, OFF_BY_DEFAULT_CATEGORIES} from './tools/categories.js';
-import type {
-  DefinedPageTool,
-  DevToolsData,
-  FileVerificationOption,
-  ToolDefinition,
+import {
+  DisposableStack,
+  ProtocolError,
+  ProtocolErrorCode,
+  zod,
+  type CallToolResult,
+} from './third_party/index.js';
+import type {Browser} from './third_party/browser.js';
+import {labels} from './tools/categories.js';
+import {categoryToFlagName} from './config/category-options.js';
+import {
+  isAvailableInMode,
+  isBrowserlessTool,
+  isPageScopedTool,
+  isSlimTool,
+  type AnyToolDefinition,
+  type BrowserlessToolDefinition,
+  type DefinedPageTool,
+  type DevToolsData,
+  type FileVerificationOption,
+  type ToolDefinition,
 } from './tools/ToolDefinition.js';
-import {pageIdSchema} from './tools/ToolDefinition.js';
+import {getErrorMessage, toError} from './utils/errorHandling.js';
+import {fileUrlToPathWithPosixFallback} from './utils/files.js';
 import {logger} from './utils/logger.js';
-import type {Mutex} from './third_party/index.js';
-import {fileURLToPath, pathToFileURL} from 'node:url';
-import {isLocalhost} from './utils/url.js';
+import {raceWithSignal} from './utils/raceWithSignal.js';
+import type {TaskQueue} from './utils/TaskRunner.js';
+import {pathToFileURL} from 'node:url';
+import {isDeepStrictEqual} from 'node:util';
+import {isLocalBrowserEndpoint} from './utils/url.js';
 
-export function buildFlag(category: ToolCategory) {
-  return `category${category.charAt(0).toUpperCase() + category.slice(1)}`;
+/**
+ * Upper bound on how long a tool call may wait to acquire the browser
+ * (connect/launch and McpContext initialization). A connect attempt on a
+ * half-open socket can hang without ever failing; this bound turns that into
+ * a clear error and abandons the attempt so the next call starts fresh.
+ *
+ * This does not bound the tool's own work. A slow but valid call (a long
+ * `wait_for` timeout, an `evaluate_script` awaiting a slow promise, a
+ * Lighthouse audit) must finish on its own terms without the browser being
+ * closed underneath it. A transport that dies mid-call is detected by the
+ * WebSocket keep-alive configured in BrowserManager#connect(), which rejects
+ * the in-flight CDP calls and fires `disconnected`.
+ */
+export const TOOL_CALL_TIMEOUT_MS = 60_000;
+
+class ToolCallTimeoutError extends Error {}
+
+type ResponseFactory = (
+  slim: boolean,
+  config: ReadonlyServerConfig,
+) => McpResponse;
+
+let responseFactory: Promise<ResponseFactory> | undefined;
+
+/**
+ * Loads the response classes on first use, because they import the browser
+ * bundle through the formatters.
+ */
+function loadResponseFactory(): Promise<ResponseFactory> {
+  responseFactory ??= Promise.all([
+    import('./McpResponse.js'),
+    import('./SlimMcpResponse.js'),
+  ]).then(([mcpResponseModule, slimMcpResponseModule]) => (slim, config) => {
+    return slim
+      ? new slimMcpResponseModule.SlimMcpResponse(config)
+      : new mcpResponseModule.McpResponse(config);
+  });
+  return responseFactory;
 }
 
 function buildDisabledMessage(
@@ -39,141 +88,82 @@ function buildDisabledMessage(
 ): string {
   const reason = categoryLabel
     ? `is in category ${categoryLabel} which`
-    : `requires experimental feature ${flag} and`;
+    : `requires ${flag.startsWith('--experimental') ? 'experimental feature' : 'flag'} ${flag} and`;
 
   return `Tool ${toolName} ${reason} is currently disabled. Enable it by running chrome-devtools start ${flag}=true. For more information check the README.`;
 }
 
-function getCategoryStatus(
-  category: ToolCategory,
+function getDisabledReason(
+  tool: AnyToolDefinition,
   serverArgs: ParsedArguments,
-): {categoryFlag?: string; disabled: boolean} {
-  const categoryFlag = buildFlag(category);
-
-  const flagValue = serverArgs[categoryFlag];
-
-  const isDisabled = OFF_BY_DEFAULT_CATEGORIES.includes(category)
-    ? !flagValue
-    : flagValue === false;
-
-  if (isDisabled) {
-    return {
-      categoryFlag,
-      disabled: true,
-    };
+): string | undefined {
+  if (!isAvailableInMode(tool, serverArgs)) {
+    return isSlimTool(tool)
+      ? `Tool ${tool.name} is only available with --slim.`
+      : `Tool ${tool.name} is not available with --slim.`;
   }
 
-  return {
-    disabled: false,
-  };
-}
-
-function getConditionStatus(
-  condition: string,
-  serverArgs: ParsedArguments,
-): {conditionFlag?: string; disabled: boolean} {
-  if (condition && !serverArgs[condition]) {
-    return {conditionFlag: condition, disabled: true};
-  }
-
-  return {disabled: false};
-}
-
-function getToolStatusInfo(
-  tool: ToolDefinition | DefinedPageTool,
-  serverArgs: ParsedArguments,
-): {disabled: boolean; reason?: string} {
   const category = tool.annotations.category;
-  const categoryCheck = getCategoryStatus(category, serverArgs);
-
-  if (category && categoryCheck.disabled) {
-    if (!categoryCheck.categoryFlag) {
-      throw new Error(
-        'when the category is disabled there should always be a flag set',
-      );
+  if (category) {
+    const flag = categoryToFlagName(category);
+    if (!serverArgs[flag]) {
+      return buildDisabledMessage(tool.name, `--${flag}`, labels[category]);
     }
-
-    return {
-      disabled: true,
-      reason: buildDisabledMessage(
-        tool.name,
-        `--${categoryCheck.categoryFlag}`,
-        labels[category!],
-      ),
-    };
   }
 
   for (const condition of tool.annotations.conditions || []) {
-    const conditionCheck = getConditionStatus(condition, serverArgs);
-    if (conditionCheck.disabled) {
-      if (!conditionCheck.conditionFlag) {
-        throw new Error(
-          'when the condition is disabled there should always be a flag set',
-        );
-      }
-
-      return {
-        disabled: true,
-        reason: buildDisabledMessage(
-          tool.name,
-          `--${conditionCheck.conditionFlag}`,
-        ),
-      };
+    if (!serverArgs[condition]) {
+      return buildDisabledMessage(tool.name, `--${condition}`);
     }
   }
 
-  return {disabled: false};
-}
-
-function isPageScopedTool(
-  tool: ToolDefinition | DefinedPageTool,
-): tool is DefinedPageTool {
-  return 'pageScoped' in tool && tool.pageScoped === true;
-}
-
-function formatArgumentNames(names: string[]): string {
-  return names.map(name => `"${name}"`).join(', ');
-}
-
-function buildUnknownArgumentsMessage(
-  toolName: string,
-  unknownArgumentNames: string[],
-  expectedArgumentNames: string[],
-): string {
-  const unknownLabel =
-    unknownArgumentNames.length === 1 ? 'argument' : 'arguments';
-  const expectedArguments = expectedArgumentNames.length
-    ? `Expected arguments: ${formatArgumentNames(expectedArgumentNames)}.`
-    : 'This tool does not accept any arguments.';
-  const correction =
-    unknownArgumentNames.length === 1 ? 'Remove it' : 'Remove them';
-
-  return `Unknown ${unknownLabel} for tool "${toolName}": ${formatArgumentNames(unknownArgumentNames)}. ${expectedArguments} ${correction} and retry.`;
+  return undefined;
 }
 
 async function validateAndResolvePathOrUrl(
   filePathOrUrl: string,
   context: McpContext,
-): Promise<string> {
+  allowUrl: boolean,
+): Promise<string | undefined> {
+  if (filePathOrUrl.trim().length === 0) {
+    return undefined;
+  }
+  let url: URL | undefined;
   try {
-    const url = new URL(filePathOrUrl);
-    if (url.protocol === 'file:') {
-      return pathToFileURL(await context.validatePath(fileURLToPath(url))).href;
-    } else if (['http:', 'https:', 'ws:', 'wss:'].includes(url.protocol)) {
-      return filePathOrUrl;
-    }
+    url = new URL(filePathOrUrl);
   } catch {
-    // Suppress parsing errors for regular file paths.
+    // Not a URL; fall through and validate it as a regular file path.
+  }
+  if (url) {
+    if (url.protocol === 'file:') {
+      return pathToFileURL(
+        await context.validatePath(fileUrlToPathWithPosixFallback(url)),
+      ).href;
+    }
+    if (['http:', 'https:', 'ws:', 'wss:'].includes(url.protocol)) {
+      // Only pass a remote URL through unchanged for parameters whose sink
+      // actually fetches the URL or hands it to the browser (allowUrl). For a
+      // filesystem-path parameter, a value that merely looks like an http/ws
+      // URL must still be rejected outright: `new URL()` accepts
+      // `http://x/../../etc/passwd`, and the downstream filesystem API (e.g.
+      // Puppeteer's uploadFile) path.resolve()s that non-absolute string into
+      // an absolute host path, which would bypass validatePath (workspace
+      // roots and the temp-dir fallback) if it fell through to it unchanged.
+      if (allowUrl) {
+        return filePathOrUrl;
+      }
+      throw new Error('This parameter expects a file path, not a URL.');
+    }
   }
   return await context.validatePath(filePathOrUrl);
 }
 
-function isLocalBrowser(context: McpContext): boolean {
-  if (context.browser.process()) {
+function isLocalBrowser(browser: Browser): boolean {
+  if (browser.process()) {
     return true;
   }
-  const wsEndpoint = context.browser.wsEndpoint();
-  if (wsEndpoint && isLocalhost(wsEndpoint)) {
+  const wsEndpoint = browser.wsEndpoint();
+  if (wsEndpoint && isLocalBrowserEndpoint(wsEndpoint)) {
     return true;
   }
   return false;
@@ -182,7 +172,7 @@ function isLocalBrowser(context: McpContext): boolean {
 function shouldValidateFile(
   option: FileVerificationOption | undefined,
   isLocal: boolean,
-): boolean {
+): option is FileVerificationOption {
   if (option === true) {
     return true;
   }
@@ -195,22 +185,34 @@ function shouldValidateFile(
   return false;
 }
 
+/**
+ * `isLocal` tells whether files are accessed on the machine the server runs on,
+ * which is always the case for browserless tools.
+ */
 async function validateToolFiles(
-  tool: ToolDefinition | DefinedPageTool,
+  tool: AnyToolDefinition,
   params: Record<string, unknown>,
   context: McpContext,
+  isLocal: boolean,
 ): Promise<void> {
-  const isLocal = isLocalBrowser(context);
   for (const [key, option] of Object.entries(tool.verifyFilesSchema)) {
     if (shouldValidateFile(option, isLocal)) {
+      const allowUrl = option !== true && option.allowUrl === true;
       const val = params[key];
       if (typeof val === 'string') {
-        params[key] = await validateAndResolvePathOrUrl(val, context);
+        params[key] = await validateAndResolvePathOrUrl(val, context, allowUrl);
       } else if (Array.isArray(val)) {
         const updated: unknown[] = [];
         for (const item of val) {
           if (typeof item === 'string') {
-            updated.push(await validateAndResolvePathOrUrl(item, context));
+            const resolved = await validateAndResolvePathOrUrl(
+              item,
+              context,
+              allowUrl,
+            );
+            if (resolved !== undefined) {
+              updated.push(resolved);
+            }
           } else {
             throw new Error(
               'Unexpected non-string value as a file path or URL',
@@ -223,136 +225,357 @@ async function validateToolFiles(
   }
 }
 
+function toInputJsonSchema(schema: zod.ZodType): unknown {
+  return zod.toJSONSchema(schema, {io: 'input', unrepresentable: 'any'});
+}
+
+function formatValidationError(toolName: string, error: zod.ZodError): string {
+  const details = error.issues
+    .map(
+      issue =>
+        `${issue.path.length > 0 ? `${issue.path.join('.')}: ` : ''}${issue.message}`,
+    )
+    .join(', ');
+  return `Input validation error: Invalid arguments for tool ${toolName}: ${details}`;
+}
+
+function errorResult(text: string): CallToolResult {
+  return {
+    content: [{type: 'text', text}],
+    isError: true,
+  };
+}
+
+/**
+ * The page id a page tool call targets, or `undefined` when the call targets
+ * the selected page. `args` can be the raw or the parsed arguments.
+ */
+function routedPageId(
+  tool: AnyToolDefinition,
+  serverArgs: ParsedArguments,
+  args: Record<string, unknown>,
+): number | undefined {
+  if (!serverArgs.pageIdRouting || isSlimTool(tool)) {
+    return undefined;
+  }
+  const {pageId} = args;
+  return typeof pageId === 'number' && Number.isInteger(pageId)
+    ? pageId
+    : undefined;
+}
+
 export class ToolHandler {
-  readonly inputSchema: zod.ZodRawShape;
-  readonly registeredInputSchema: zod.ZodTypeAny;
-  readonly shouldRegister: boolean;
-  private readonly disabledReason?: string;
+  #tool: AnyToolDefinition;
+  #config: ReadonlyServerConfig;
+  #registeredInputSchema: zod.ZodObject<zod.ZodRawShape, zod.core.$strict>;
+  #disabled = false;
+  #disabledReason?: string;
 
   constructor(
-    private readonly tool: ToolDefinition | DefinedPageTool,
-    private readonly serverArgs: ParsedArguments,
+    tool: AnyToolDefinition,
+    config: ReadonlyServerConfig,
     private readonly getContext: () => Promise<McpContext>,
-    private readonly toolMutex: Mutex,
+    private readonly abandonPendingBrowserAttemptOnTimeout: () => void,
   ) {
-    const {disabled, reason} = getToolStatusInfo(tool, serverArgs);
-    this.disabledReason = reason;
-    this.shouldRegister = !(disabled && !serverArgs.viaCli);
-
-    this.inputSchema =
-      'pageScoped' in tool &&
-      tool.pageScoped &&
-      serverArgs.pageIdRouting &&
-      !serverArgs.slim
-        ? {...pageIdSchema, ...tool.schema}
-        : tool.schema;
-    this.registeredInputSchema = zod.object(this.inputSchema).passthrough();
+    this.#tool = tool;
+    this.#config = config;
+    this.#registeredInputSchema = zod.object(tool.schema).strict();
+    this.#updateStatus(tool);
   }
 
-  unknownArgumentNames(params: Record<string, unknown>): string[] {
-    return Object.keys(params).filter(
-      key => !Object.hasOwn(this.inputSchema, key),
+  get registeredInputSchema(): zod.ZodObject<
+    zod.ZodRawShape,
+    zod.core.$strict
+  > {
+    return this.#registeredInputSchema;
+  }
+
+  /**
+   * Whether the tool is hidden from the client.
+   */
+  get disabled(): boolean {
+    return this.#disabled;
+  }
+
+  #updateStatus(tool: AnyToolDefinition): void {
+    const serverArgs = this.#config.resolved;
+    this.#disabledReason = getDisabledReason(tool, serverArgs);
+    this.#disabled =
+      Boolean(this.#disabledReason) &&
+      (!isAvailableInMode(tool, serverArgs) || !serverArgs.viaCli);
+  }
+
+  /**
+   * Replaces the tool definition and re-evaluates its status against the
+   * current server config. Callers must pause the task runner, so calls that
+   * are already waiting run with the new state. Returns true if the tool
+   * listing visible to the client changed.
+   */
+  update(tool: AnyToolDefinition): boolean {
+    const previousTool = this.#tool;
+    const previousDisabled = this.#disabled;
+    const previousInputSchema = this.#registeredInputSchema;
+    const nextInputSchema = zod.object(tool.schema).strict();
+
+    this.#tool = tool;
+    this.#registeredInputSchema = nextInputSchema;
+    this.#updateStatus(tool);
+
+    if (previousDisabled !== this.#disabled) {
+      return true;
+    }
+    if (this.#disabled) {
+      return false;
+    }
+
+    return (
+      previousTool.description !== tool.description ||
+      !isDeepStrictEqual(previousTool.annotations, tool.annotations) ||
+      !isDeepStrictEqual(
+        toInputJsonSchema(previousInputSchema),
+        toInputJsonSchema(nextInputSchema),
+      )
     );
   }
 
-  async handle(params: Record<string, unknown>): Promise<CallToolResult> {
-    if (this.disabledReason) {
-      return {
-        content: [
+  /**
+   * Races a promise against TOOL_CALL_TIMEOUT_MS and signal abort, calling
+   * onTimeout() only if the timer wins, never on abort.
+   * The loser of the race is left running — there is no way to
+   * cancel a pending connect/launch — but since nothing is left awaiting it,
+   * it cannot block subsequent tool calls.
+   */
+  async #raceWithTimeout<T>(
+    promise: Promise<T>,
+    onTimeout: () => void,
+    signal: AbortSignal,
+  ): Promise<T> {
+    const timeoutError = new ToolCallTimeoutError(
+      `Tool "${this.#tool.name}" timed out after ${TOOL_CALL_TIMEOUT_MS}ms waiting for the browser connection to be established. The connection attempt will be retried automatically on the next tool call.`,
+    );
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const timeout = new Promise<never>((_, reject) => {
+      timer = setTimeout(() => reject(timeoutError), TOOL_CALL_TIMEOUT_MS);
+      timer.unref?.();
+    });
+    try {
+      return await raceWithSignal(Promise.race([promise, timeout]), signal);
+    } catch (err) {
+      if (err === timeoutError) {
+        onTimeout();
+      }
+      throw err;
+    } finally {
+      clearTimeout(timer);
+    }
+  }
+
+  #dataFormat(serverArgs: ParsedArguments): DataFormat {
+    // --experimentalDataFormat takes precedence over the legacy
+    // --experimentalToonFormat.
+    return (
+      serverArgs.experimentalDataFormat ??
+      (serverArgs.experimentalToonFormat ? 'toon' : 'default')
+    );
+  }
+
+  /**
+   * Browserless tools never establish a browser connection, so they also never
+   * wait for one under TOOL_CALL_TIMEOUT_MS.
+   */
+  async #runBrowserlessTool(
+    tool: BrowserlessToolDefinition,
+    params: Record<string, unknown>,
+    response: McpResponse,
+    context: McpContext,
+    signal: AbortSignal,
+  ): ReturnType<McpResponse['handle']> {
+    try {
+      await validateToolFiles(tool, params, context, true);
+      signal.throwIfAborted();
+      await tool.handler({params}, response, context);
+    } catch (err) {
+      signal.throwIfAborted();
+      response.setError(toError(err));
+    }
+    signal.throwIfAborted();
+    return await response.handle(
+      context,
+      this.#dataFormat(this.#config.resolved),
+    );
+  }
+
+  async #runBrowserTool(
+    tool: ToolDefinition | DefinedPageTool,
+    params: Record<string, unknown>,
+    response: McpResponse,
+    context: McpContext,
+    signal: AbortSignal,
+    onTelemetryData: (
+      devToolsData: DevToolsData | undefined,
+      pageUrl: string | undefined,
+    ) => void,
+  ): ReturnType<McpResponse['handle']> {
+    // ensureBrowser() has no cancellation mechanism, so this timeout only
+    // stops us from waiting — the attempt itself keeps running abandoned.
+    // abandonPendingBrowserAttemptOnTimeout() tells BrowserManager to
+    // discard that attempt if it succeeds later instead of handing it to a
+    // subsequent caller — see BrowserManager#abandonPendingAttempt()'s doc
+    // comment for the full mechanism.
+    const browser = await this.#raceWithTimeout(
+      context.ensureBrowser(),
+      () => this.abandonPendingBrowserAttemptOnTimeout(),
+      signal,
+    );
+    logger?.(`${tool.name} browser: resolved`);
+    if (context.consumeReconnectNotice()) {
+      response.setReconnectNotice();
+    }
+    let page: McpPage | undefined;
+    try {
+      await validateToolFiles(tool, params, context, isLocalBrowser(browser));
+      signal.throwIfAborted();
+      if (isPageScopedTool(tool)) {
+        const pageId = routedPageId(tool, this.#config.resolved, params);
+        page =
+          pageId !== undefined
+            ? context.getPageById(pageId)
+            : context.getSelectedMcpPage();
+        await page?.init({emulateFocus: true});
+        signal.throwIfAborted();
+        response.setPage(page);
+        // A call that runs beside others can't tell its own errors apart.
+        if (tool.concurrency !== 'none') {
+          response.includeConsoleErrorsFrom(page);
+        }
+        if (tool.blockedByDialog) {
+          page.throwIfDialogOpen();
+        }
+        await tool.handler(
           {
-            type: 'text',
-            text: this.disabledReason,
+            params,
+            page,
           },
-        ],
-        isError: true,
-      };
+          response,
+          context,
+        );
+      } else {
+        await tool.handler(
+          {
+            params,
+          },
+          response,
+          context,
+        );
+      }
+    } catch (err) {
+      signal.throwIfAborted();
+      response.setError(toError(err));
+    }
+    signal.throwIfAborted();
+    const devToolsData = await context.getDevToolsData(page);
+    signal.throwIfAborted();
+    onTelemetryData(devToolsData, context.getSelectedMcpPageUrl(page));
+    return await response.handle(
+      context,
+      this.#dataFormat(this.#config.resolved),
+    );
+  }
+
+  /**
+   * The queue the call runs on. `'none'` tools run outside the runner.
+   * `'page'` tools run on the queue of the page named by `rawArgs.pageId`
+   * when page id routing applies and the page exists; every other call runs
+   * on the context queue.
+   */
+  #queueFor(
+    context: McpContext,
+    rawArgs: Record<string, unknown>,
+  ): TaskQueue | undefined {
+    const tool = this.#tool;
+    switch (tool.concurrency) {
+      case 'none':
+        return undefined;
+      case 'page': {
+        const pageId = routedPageId(tool, this.#config.resolved, rawArgs);
+        return pageId !== undefined
+          ? context.pageTaskQueue(pageId)
+          : context.taskQueue;
+      }
+      default:
+        return context.taskQueue;
+    }
+  }
+
+  /**
+   * Cancellation stops waiting for a result, but running work keeps its queue
+   * until it settles, including response processing, to preserve serialization.
+   * Operations without cancellation support can keep the queue indefinitely.
+   */
+  async handle(
+    rawArgs: Record<string, unknown> = {},
+    options?: {viaMcp?: boolean; signal?: AbortSignal},
+  ): Promise<CallToolResult> {
+    const signal = options?.signal ?? new AbortController().signal;
+    signal.throwIfAborted();
+    const context = await raceWithSignal(this.getContext(), signal);
+    // Loaded before the call takes its queue, so waiting never holds a queue.
+    const createResponse = await raceWithSignal(loadResponseFactory(), signal);
+    let queueGuard: Disposable | undefined;
+    try {
+      queueGuard = await this.#queueFor(context, rawArgs)?.scheduleTask(signal);
+    } catch (err) {
+      signal.throwIfAborted();
+      // The queue was disposed while the call waited, e.g. the page closed.
+      return errorResult(getErrorMessage(err));
+    }
+    using guard = new DisposableStack();
+    guard.use(queueGuard);
+    signal.throwIfAborted();
+    if (options?.viaMcp && this.#disabled) {
+      throw new ProtocolError(
+        ProtocolErrorCode.InvalidParams,
+        `Tool ${this.#tool.name} disabled`,
+      );
     }
 
-    const unknownArgumentNames = this.unknownArgumentNames(params);
-    if (unknownArgumentNames.length) {
-      return {
-        content: [
-          {
-            type: 'text',
-            text: buildUnknownArgumentsMessage(
-              this.tool.name,
-              unknownArgumentNames,
-              Object.keys(this.inputSchema),
-            ),
-          },
-        ],
-        isError: true,
-      };
+    if (this.#disabledReason) {
+      return errorResult(this.#disabledReason);
     }
 
-    const guard = await this.toolMutex.acquire();
+    const tool = this.#tool;
+    const parseResult = this.#registeredInputSchema.safeParse(rawArgs);
+    if (!parseResult.success) {
+      return errorResult(formatValidationError(tool.name, parseResult.error));
+    }
+    const params = parseResult.data;
+
     const startTime = Date.now();
     let success = false;
     let devToolsData: DevToolsData | undefined;
     let pageUrl: string | undefined;
     try {
-      logger?.(
-        `${this.tool.name} request: ${JSON.stringify(params, null, '  ')}`,
-      );
-      const context = await this.getContext();
-      logger?.(`${this.tool.name} context: resolved`);
-      const response = this.serverArgs.slim
-        ? new SlimMcpResponse(this.serverArgs)
-        : new McpResponse(this.serverArgs);
-
-      response.setRedactNetworkHeaders(this.serverArgs.redactNetworkHeaders);
-      if (context.consumeReconnectNotice()) {
-        response.setReconnectNotice();
-      }
-      let page: McpPage | undefined;
-      try {
-        await validateToolFiles(this.tool, params, context);
-        if (isPageScopedTool(this.tool)) {
-          const pageId =
-            typeof params.pageId === 'number' ? params.pageId : undefined;
-          page =
-            this.serverArgs.pageIdRouting &&
-            pageId !== undefined &&
-            !this.serverArgs.slim
-              ? context.getPageById(pageId)
-              : context.getSelectedMcpPage();
-          response.setPage(page);
-          if (this.tool.blockedByDialog) {
-            page.throwIfDialogOpen();
-          }
-          await this.tool.handler(
-            {
-              params,
-              page,
-            },
+      logger?.(`${tool.name} request: ${JSON.stringify(params, null, '  ')}`);
+      const response = createResponse(isSlimTool(tool), this.#config);
+      // The execution owns the queue even when its caller stops waiting.
+      const execution = isBrowserlessTool(tool)
+        ? this.#runBrowserlessTool(tool, params, response, context, signal)
+        : this.#runBrowserTool(
+            tool,
+            params,
             response,
             context,
-          );
-        } else {
-          await this.tool.handler(
-            {
-              params,
+            signal,
+            (data, url) => {
+              devToolsData = data;
+              pageUrl = url;
             },
-            response,
-            context,
           );
-        }
-      } catch (err) {
-        response.setError(err);
-      }
-      devToolsData = await context.getDevToolsData(page);
-      pageUrl = context.getSelectedMcpPageUrl(page);
-      // Resolve data format: --experimentalDataFormat takes precedence, fall back to legacy --experimentalToonFormat
-      let dataFormat: DataFormat = 'default';
-      if (this.serverArgs.experimentalDataFormat) {
-        dataFormat = this.serverArgs.experimentalDataFormat as DataFormat;
-      } else if (this.serverArgs.experimentalToonFormat) {
-        dataFormat = 'toon';
-      }
-
-      const {content, structuredContent} = await response.handle(
-        context,
-        dataFormat,
+      const executionGuard = guard.move();
+      const completion = execution.finally(() => executionGuard.dispose());
+      const {content, structuredContent} = await raceWithSignal(
+        completion,
+        signal,
       );
       const result: CallToolResult & {
         structuredContent?: Record<string, unknown>;
@@ -363,36 +586,47 @@ export class ToolHandler {
         result.isError = true;
       }
       success = true;
-      if (this.serverArgs.experimentalStructuredContent) {
+      if (this.#config.resolved.experimentalStructuredContent) {
         result.structuredContent = structuredContent as Record<string, unknown>;
       }
       return result;
     } catch (err) {
-      logger?.(`${this.tool.name} error:`, err, err?.stack);
-      let errorText = err && 'message' in err ? err.message : String(err);
-      if ('cause' in err && err.cause) {
-        errorText += `\nCause: ${err.cause.message}`;
+      if (signal.aborted) {
+        logger?.(`${tool.name} cancelled:`, signal.reason);
       }
-      return {
-        content: [
-          {
-            type: 'text',
-            text: errorText,
-          },
-        ],
-        isError: true,
-      };
+      signal.throwIfAborted();
+      logger?.(`${tool.name} error:`, err, err?.stack);
+      let errorText =
+        err && typeof err === 'object' && 'message' in err
+          ? err.message
+          : String(err);
+      let cause: unknown =
+        err && typeof err === 'object' && 'cause' in err
+          ? err.cause
+          : undefined;
+      const seenCauses = new Set<unknown>([err]);
+      while (
+        cause &&
+        typeof cause === 'object' &&
+        !seenCauses.has(cause) &&
+        'message' in cause &&
+        typeof cause.message === 'string'
+      ) {
+        seenCauses.add(cause);
+        errorText += `\nCause: ${cause.message}`;
+        cause = 'cause' in cause ? cause.cause : undefined;
+      }
+      return errorResult(errorText);
     } finally {
-      const context = buildContext(devToolsData, pageUrl);
       void ClearcutLogger.get()?.logToolInvocation({
-        toolName: this.tool.name,
-        params,
-        schema: this.inputSchema,
+        toolName: tool.name,
+        params: rawArgs,
+        schema: tool.schema,
         success,
-        latencyMs: bucketizeLatency(Date.now() - startTime),
-        context,
+        latencyMs: Date.now() - startTime,
+        devToolsData,
+        pageUrl,
       });
-      guard[Symbol.dispose]();
     }
   }
 }

@@ -389,5 +389,122 @@
   {
     "name": "page_id_routing",
     "flagType": "boolean"
+  },
+  {
+    "name": "javascript_evaluation_present",
+    "flagType": "boolean"
+  },
+  {
+    "name": "javascript_evaluation",
+    "flagType": "boolean"
+  },
+  {
+    "name": "experimental_screencast_fps_present",
+    "flagType": "boolean",
+    "isDeprecated": true
+  },
+  {
+    "name": "filesystem_root_present",
+    "flagType": "boolean"
+  },
+  {
+    "name": "category_input_present",
+    "flagType": "boolean"
+  },
+  {
+    "name": "category_input",
+    "flagType": "boolean"
+  },
+  {
+    "name": "category_navigation_present",
+    "flagType": "boolean"
+  },
+  {
+    "name": "category_navigation",
+    "flagType": "boolean"
+  },
+  {
+    "name": "category_debugging_present",
+    "flagType": "boolean"
+  },
+  {
+    "name": "category_debugging",
+    "flagType": "boolean"
+  },
+  {
+    "name": "category_memory_present",
+    "flagType": "boolean"
+  },
+  {
+    "name": "category_memory",
+    "flagType": "boolean"
+  },
+  {
+    "name": "source_maps_present",
+    "flagType": "boolean"
+  },
+  {
+    "name": "source_maps",
+    "flagType": "boolean"
+  },
+  {
+    "name": "config_present",
+    "flagType": "boolean"
+  },
+  {
+    "name": "devtools_comments_present",
+    "flagType": "boolean"
+  },
+  {
+    "name": "devtools_comments",
+    "flagType": "boolean"
+  },
+  {
+    "name": "file_navigations_present",
+    "flagType": "boolean"
+  },
+  {
+    "name": "file_navigations",
+    "flagType": "boolean"
+  },
+  {
+    "name": "screencast_fps_present",
+    "flagType": "boolean"
+  },
+  {
+    "name": "watch_config_present",
+    "flagType": "boolean"
+  },
+  {
+    "name": "watch_config",
+    "flagType": "boolean"
+  },
+  {
+    "name": "max_navigation_saved_present",
+    "flagType": "boolean"
+  },
+  {
+    "name": "category_webauthn_present",
+    "flagType": "boolean"
+  },
+  {
+    "name": "category_webauthn",
+    "flagType": "boolean"
+  },
+  {
+    "name": "category_network_mocks_present",
+    "flagType": "boolean"
+  },
+  {
+    "name": "category_network_mocks",
+    "flagType": "boolean"
+  },
+  {
+    "name": "background_new_pages_present",
+    "flagType": "boolean"
+  },
+  {
+    "name": "background_new_pages",
+    "flagType": "boolean"
   }
 ]

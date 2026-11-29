@@ -1,6 +1,6 @@
 {
   "name": "chrome-devtools-mcp",
-  "version": "1.8.1",
+  "version": "1.14.0",
   "description": "Reliable automation, in-depth debugging, and performance analysis in Chrome using Chrome DevTools and Puppeteer",
   "mcpServers": {
     "chrome-devtools": {
@@ -10,7 +10,7 @@
         "--no-usage-statistics"
       ],
       "env": {
-        "_RETRY": "fork-node-launcher-1.8.1"
+        "_RETRY": "fork-node-launcher-1.14.0"
       }
     }
   }

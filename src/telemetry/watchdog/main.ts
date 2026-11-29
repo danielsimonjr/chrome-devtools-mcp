@@ -10,19 +10,15 @@ import readline from 'node:readline';
 import {parseArgs} from 'node:util';
 
 import {logger, flushLogs, saveLogsToFile} from '../../utils/logger.js';
-import type {OsType} from '../types.js';
-import {WatchdogMessageType} from '../types.js';
+import {WatchdogMessageType, type LoggingAttrs} from '../types.js';
 
 import {ClearcutSender} from './ClearcutSender.js';
 
-interface WatchdogArgs {
+interface WatchdogArgs extends LoggingAttrs {
   // Required arguments
   parentPid: number;
-  appVersion: string;
-  osType: OsType;
   // Optional arguments
   logFile?: string;
-  clearcutEndpoint?: string;
   clearcutForceFlushIntervalMs?: number;
   clearcutIncludePidHeader?: boolean;
 }
@@ -33,6 +29,7 @@ function parseWatchdogArgs(): WatchdogArgs {
       'parent-pid': {type: 'string'},
       'app-version': {type: 'string'},
       'os-type': {type: 'string'},
+      'session-id': {type: 'string'},
       'log-file': {type: 'string'},
       'clearcut-endpoint': {type: 'string'},
       'clearcut-force-flush-interval-ms': {type: 'string'},
@@ -44,17 +41,30 @@ function parseWatchdogArgs(): WatchdogArgs {
   const parentPid = parseInt(values['parent-pid'] ?? '', 10);
   const appVersion = values['app-version'];
   const osType = parseInt(values['os-type'] ?? '', 10);
-  if (isNaN(parentPid) || !appVersion || isNaN(osType)) {
+  const sessionId = values['session-id'];
+  const clearcutEndpoint = values['clearcut-endpoint'];
+  if (
+    isNaN(parentPid) ||
+    !appVersion ||
+    isNaN(osType) ||
+    !sessionId ||
+    !clearcutEndpoint
+  ) {
     console.error(
       'Invalid arguments provided for watchdog process: ',
-      JSON.stringify({parentPid, appVersion, osType}),
+      JSON.stringify({
+        parentPid,
+        appVersion,
+        osType,
+        sessionId,
+        hasClearcutEndpoint: Boolean(clearcutEndpoint),
+      }),
     );
     process.exit(1);
   }
 
   // Parse Optional Arguments
   const logFile = values['log-file'];
-  const clearcutEndpoint = values['clearcut-endpoint'];
   const clearcutIncludePidHeader = values['clearcut-include-pid-header'];
   let clearcutForceFlushIntervalMs: number | undefined;
   if (values['clearcut-force-flush-interval-ms']) {
@@ -68,20 +78,22 @@ function parseWatchdogArgs(): WatchdogArgs {
     parentPid,
     appVersion,
     osType,
-    logFile,
+    sessionId,
     clearcutEndpoint,
+    logFile,
     clearcutForceFlushIntervalMs,
     clearcutIncludePidHeader,
   };
 }
 
-function main() {
+function main(): void {
   const {
     parentPid,
     appVersion,
     osType,
-    logFile,
+    sessionId,
     clearcutEndpoint,
+    logFile,
     clearcutForceFlushIntervalMs,
     clearcutIncludePidHeader,
   } = parseWatchdogArgs();
@@ -90,7 +102,7 @@ function main() {
     logStream = saveLogsToFile(logFile);
   }
 
-  const exit = (code: number) => {
+  const exit = (code: number): void => {
     if (!logStream) {
       process.exit(code);
     }
@@ -116,14 +128,15 @@ function main() {
 
   const sender = new ClearcutSender({
     appVersion,
-    osType: osType,
+    osType,
+    sessionId,
     clearcutEndpoint,
     forceFlushIntervalMs: clearcutForceFlushIntervalMs,
     includePidHeader: clearcutIncludePidHeader,
   });
 
   let isShuttingDown = false;
-  function onParentDeath(reason: string) {
+  function onParentDeath(reason: string): void {
     if (isShuttingDown) {
       return;
     }

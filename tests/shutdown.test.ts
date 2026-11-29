@@ -5,12 +5,12 @@
  */
 
 import assert from 'node:assert';
-import type {ChildProcessByStdio} from 'node:child_process';
-import {spawn} from 'node:child_process';
+import {spawn, type ChildProcessByStdio} from 'node:child_process';
+import path from 'node:path';
 import type {Readable, Writable} from 'node:stream';
 import {describe, it} from 'node:test';
 
-import {executablePath} from 'puppeteer';
+import {getExecutablePath} from './utils.js';
 
 type Server = ChildProcessByStdio<Writable, Readable, Readable>;
 
@@ -24,13 +24,13 @@ const EXIT_TIMEOUT_MS = 15000;
 
 async function spawnServer(): Promise<Server> {
   const child = spawn(
-    'node',
+    process.execPath,
     [
-      'build/src/bin/chrome-devtools-mcp.js',
+      path.resolve(import.meta.dirname, '../src/bin/chrome-devtools-mcp.js'),
       '--headless',
       '--isolated',
       '--executable-path',
-      await executablePath(),
+      await getExecutablePath(),
     ],
     {
       env: {
@@ -165,10 +165,12 @@ async function setupServerWithRetry(): Promise<Server> {
       await new Promise(r => setTimeout(r, 500));
     }
   }
-  throw lastError;
+  throw lastError ?? new Error('Failed without an error');
 }
 
-describe('shutdown', () => {
+// Each test starts its own server and Chrome, so the tests run in parallel.
+// The budget only measures the time from the signal to the process exit.
+describe('shutdown', {concurrency: true}, () => {
   it('exits within budget on stdin EOF after Chrome launch', async () => {
     const child = await setupServerWithRetry();
     child.stdin.end();
