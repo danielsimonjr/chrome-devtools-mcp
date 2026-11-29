@@ -55,11 +55,12 @@ var __disposeResources = (this && this.__disposeResources) || (function (Suppres
     var e = new Error(message);
     return e.name = "SuppressedError", e.error = error, e.suppressed = suppressed, e;
 });
-import { zod } from '../third_party/index.js';
-import { parseKey } from '../utils/keyboard.js';
+import { loadBrowser, zod } from '../third_party/index.js';
+import { parseKey, throwIfInvalidKey } from '../utils/keyboard.js';
 import { logger } from '../utils/logger.js';
+import { raceWithSignal } from '../utils/raceWithSignal.js';
 import { ToolCategory } from './categories.js';
-import { definePageTool } from './ToolDefinition.js';
+import { definePageTool, zodTransform, } from './ToolDefinition.js';
 const dblClickSchema = zod
     .boolean()
     .optional()
@@ -70,15 +71,51 @@ const includeSnapshotSchema = zod
     .describe('Whether to include a snapshot in the response. Default is false.');
 const submitKeySchema = zod
     .string()
+    // An empty string means no submit key, as before.
+    .transform(zodTransform((key) => key === '' ? undefined : throwIfInvalidKey(key)))
     .optional()
     .describe('Optional key to press after typing. E.g., "Enter", "Tab", "Escape"');
-function handleActionError(error, uid) {
+/**
+ * Locator actions abort or time out while the page is blocked by a JavaScript
+ * dialog, even though the action itself was dispatched and opened that dialog.
+ * The open dialog is already reported in the response, so treat this as an
+ * interruption instead of a failure.
+ */
+async function handleActionError(error, uid, page) {
+    if (page.getDialog()) {
+        logger?.('action interrupted by a dialog', error);
+        return;
+    }
     logger?.('failed to act using a locator', error);
-    throw new Error(`Failed to interact with the element with uid ${uid}. The element did not become interactive within the configured timeout.`, {
+    const { TimeoutError } = await loadBrowser();
+    const reason = error instanceof TimeoutError
+        ? 'The element did not become interactive within the configured timeout.'
+        : error instanceof Error
+            ? error.message
+            : String(error);
+    throw new Error(`Failed to interact with the element with uid ${uid}. ${reason}`, {
         cause: error,
     });
 }
-async function selectNativeSelectOption(handle) {
+/**
+ * Runs raw mouse or keyboard input. Unlike locator actions, these CDP calls
+ * take no AbortSignal and do not return while a JavaScript dialog is open, so
+ * the action is raced against the signal that is aborted when a dialog opens.
+ * Returns `undefined` if the action opened a dialog.
+ */
+async function waitForEventsAfterRawInput(page, action) {
+    try {
+        return await page.waitForEventsAfterAction(signal => raceWithSignal(action(), signal));
+    }
+    catch (error) {
+        if (!page.getDialog()) {
+            throw error;
+        }
+        logger?.('action interrupted by a dialog', error);
+        return undefined;
+    }
+}
+async function selectNativeSelectOption(handle, signal) {
     const env_1 = { stack: [], error: void 0, hasError: false };
     try {
         const selectHandle = __addDisposableResource(env_1, await handle.evaluateHandle(node => {
@@ -105,7 +142,7 @@ async function selectNativeSelectOption(handle) {
         if (typeof value !== 'string') {
             return false;
         }
-        await select.asLocator().fill(value);
+        await select.asLocator().fill(value, { signal });
         return true;
     }
     catch (e_1) {
@@ -116,7 +153,7 @@ async function selectNativeSelectOption(handle) {
         __disposeResources(env_1);
     }
 }
-export const click = definePageTool({
+export const click = definePageTool(() => ({
     name: 'click',
     description: `Clicks on the provided element`,
     annotations: {
@@ -131,6 +168,7 @@ export const click = definePageTool({
         includeSnapshot: includeSnapshotSchema,
     },
     blockedByDialog: true,
+    concurrency: 'page',
     verifyFilesSchema: {},
     handler: async (request, response) => {
         const env_2 = { stack: [], error: void 0, hasError: false };
@@ -140,13 +178,14 @@ export const click = definePageTool({
             const aXNode = request.page.getAXNodeByUid(uid);
             const shouldSelectNativeOption = !request.params.dblClick && aXNode?.role === 'option';
             try {
-                const result = await request.page.waitForEventsAfterAction(async () => {
+                const result = await request.page.waitForEventsAfterAction(async (signal) => {
                     if (shouldSelectNativeOption &&
-                        (await selectNativeSelectOption(handle))) {
+                        (await selectNativeSelectOption(handle, signal))) {
                         return;
                     }
                     await handle.asLocator().click({
                         count: request.params.dblClick ? 2 : 1,
+                        signal,
                     });
                 });
                 response.appendResponseLine(request.params.dblClick
@@ -158,7 +197,10 @@ export const click = definePageTool({
                 }
             }
             catch (error) {
-                handleActionError(error, uid);
+                await handleActionError(error, uid, request.page);
+                response.appendResponseLine(request.params.dblClick
+                    ? `The element was double clicked and it opened a dialog.`
+                    : `The element was clicked and it opened a dialog.`);
             }
         }
         catch (e_2) {
@@ -169,8 +211,8 @@ export const click = definePageTool({
             __disposeResources(env_2);
         }
     },
-});
-export const clickAt = definePageTool({
+}));
+export const clickAt = definePageTool(() => ({
     name: 'click_at',
     description: `Clicks at the provided coordinates`,
     annotations: {
@@ -185,14 +227,21 @@ export const clickAt = definePageTool({
         includeSnapshot: includeSnapshotSchema,
     },
     blockedByDialog: true,
+    concurrency: 'page',
     verifyFilesSchema: {},
     handler: async (request, response) => {
         const page = request.page;
-        const result = await page.waitForEventsAfterAction(async () => {
+        const result = await waitForEventsAfterRawInput(page, async () => {
             await page.pptrPage.mouse.click(request.params.x, request.params.y, {
                 count: request.params.dblClick ? 2 : 1,
             });
         });
+        if (!result) {
+            response.appendResponseLine(request.params.dblClick
+                ? `The double click at the coordinates opened a dialog.`
+                : `The click at the coordinates opened a dialog.`);
+            return;
+        }
         response.appendResponseLine(request.params.dblClick
             ? `Successfully double clicked at the coordinates`
             : `Successfully clicked at the coordinates`);
@@ -201,8 +250,8 @@ export const clickAt = definePageTool({
             response.includeSnapshot();
         }
     },
-});
-export const hover = definePageTool({
+}));
+export const hover = definePageTool(() => ({
     name: 'hover',
     description: `Hover over the provided element`,
     annotations: {
@@ -216,6 +265,7 @@ export const hover = definePageTool({
         includeSnapshot: includeSnapshotSchema,
     },
     blockedByDialog: true,
+    concurrency: 'page',
     verifyFilesSchema: {},
     handler: async (request, response) => {
         const env_3 = { stack: [], error: void 0, hasError: false };
@@ -223,8 +273,8 @@ export const hover = definePageTool({
             const uid = request.params.uid;
             const handle = __addDisposableResource(env_3, await request.page.getElementByUid(uid), false);
             try {
-                const result = await request.page.waitForEventsAfterAction(async () => {
-                    await handle.asLocator().hover();
+                const result = await request.page.waitForEventsAfterAction(async (signal) => {
+                    await handle.asLocator().hover({ signal });
                 });
                 response.appendResponseLine(`Successfully hovered over the element`);
                 response.attachWaitForResult(result);
@@ -233,7 +283,8 @@ export const hover = definePageTool({
                 }
             }
             catch (error) {
-                handleActionError(error, uid);
+                await handleActionError(error, uid, request.page);
+                response.appendResponseLine(`The element was hovered and it opened a dialog.`);
             }
         }
         catch (e_3) {
@@ -244,26 +295,26 @@ export const hover = definePageTool({
             __disposeResources(env_3);
         }
     },
-});
+}));
 // The AXNode for an option doesn't contain its `value`. We set text content of the option as value.
 // If the form is a combobox, we need to find the correct option by its text value.
 // To do that, loop through the children while checking which child's text matches the requested value (requested value is actually the text content).
 // When the correct option is found, use the element handle to get the real value.
-async function selectOption(handle, aXNode, value) {
+async function selectOption(handle, aXNode, value, signal) {
     let optionFound = false;
     for (const child of aXNode.children) {
         if (child.role === 'option' && child.name === value && child.value) {
             const env_4 = { stack: [], error: void 0, hasError: false };
             try {
                 optionFound = true;
-                const childHandle = __addDisposableResource(env_4, await child.elementHandle(), false);
+                const childHandle = __addDisposableResource(env_4, await raceWithSignal(child.elementHandle(), signal), false);
                 if (childHandle) {
                     const env_5 = { stack: [], error: void 0, hasError: false };
                     try {
-                        const childValueHandle = __addDisposableResource(env_5, await childHandle.getProperty('value'), false);
-                        const childValue = await childValueHandle.jsonValue();
+                        const childValueHandle = __addDisposableResource(env_5, await raceWithSignal(childHandle.getProperty('value'), signal), false);
+                        const childValue = await raceWithSignal(childValueHandle.jsonValue(), signal);
                         if (typeof childValue === 'string') {
-                            await handle.asLocator().fill(childValue);
+                            await handle.asLocator().fill(childValue, { signal });
                         }
                         break;
                     }
@@ -292,54 +343,82 @@ async function selectOption(handle, aXNode, value) {
 function hasOptionChildren(aXNode) {
     return aXNode.children.some(child => child.role === 'option');
 }
-async function fillFormElement(uid, value, context, page) {
-    const env_6 = { stack: [], error: void 0, hasError: false };
+/**
+ * Fills one or more form elements and waits for resulting page events in a
+ * single `waitForEventsAfterAction` call.
+ * If an element opens a JavaScript dialog, returns the `interruptedUid` of that
+ * element so the caller can report it without filling remaining elements.
+ */
+async function fillFormElements(elements, page) {
+    let currentUid;
     try {
-        const handle = __addDisposableResource(env_6, await page.getElementByUid(uid), false);
-        try {
-            const aXNode = page.getAXNodeByUid(uid);
-            // We assume that combobox needs to be handled as select if it has
-            // role='combobox' and option children.
-            if (aXNode && aXNode.role === 'combobox' && hasOptionChildren(aXNode)) {
-                await selectOption(handle, aXNode, value);
-            }
-            else {
-                const isToggle = await handle.evaluate(el => {
-                    if (el instanceof HTMLInputElement) {
-                        return el.type === 'checkbox' || el.type === 'radio';
-                    }
-                    const role = el.getAttribute('role');
-                    return role === 'checkbox' || role === 'radio' || role === 'switch';
-                });
-                if (isToggle) {
-                    if (['true', 'false'].includes(value)) {
-                        await handle.asLocator().fill(value === 'true');
+        const result = await page.waitForEventsAfterAction(async (signal) => {
+            for (const { uid, value } of elements) {
+                const env_6 = { stack: [], error: void 0, hasError: false };
+                try {
+                    const previousUid = currentUid;
+                    currentUid = undefined;
+                    const handle = __addDisposableResource(env_6, await raceWithSignal(page.getElementByUid(uid), signal).catch(error => {
+                        if (signal.aborted && previousUid) {
+                            currentUid = previousUid;
+                        }
+                        throw error;
+                    }), false);
+                    currentUid = uid;
+                    const aXNode = page.getAXNodeByUid(uid);
+                    // We assume that combobox needs to be handled as select if it has
+                    // role='combobox' and option children.
+                    if (aXNode && aXNode.role === 'combobox' && hasOptionChildren(aXNode)) {
+                        await raceWithSignal(selectOption(handle, aXNode, value, signal), signal);
                     }
                     else {
-                        throw new Error(`Checkboxes, radio boxes and toggles require "true" or "false" value, but ${value} was used`);
+                        const isToggle = await raceWithSignal(handle.evaluate(el => {
+                            if (el instanceof HTMLInputElement) {
+                                return el.type === 'checkbox' || el.type === 'radio';
+                            }
+                            const role = el.getAttribute('role');
+                            return (role === 'checkbox' || role === 'radio' || role === 'switch');
+                        }), signal);
+                        if (isToggle) {
+                            if (['true', 'false'].includes(value)) {
+                                await handle.asLocator().fill(value === 'true', { signal });
+                            }
+                            else {
+                                throw new Error(`Checkboxes, radio boxes and toggles require "true" or "false" value, but ${value} was used`);
+                            }
+                        }
+                        else {
+                            // Increase timeout for longer input values.
+                            const timeoutPerChar = 10; // ms
+                            const fillTimeout = page.pptrPage.getDefaultTimeout() + value.length * timeoutPerChar;
+                            await handle
+                                .asLocator()
+                                .setTimeout(fillTimeout)
+                                .fill(value, { signal });
+                        }
                     }
+                    signal.throwIfAborted();
                 }
-                else {
-                    // Increase timeout for longer input values.
-                    const timeoutPerChar = 10; // ms
-                    const fillTimeout = page.pptrPage.getDefaultTimeout() + value.length * timeoutPerChar;
-                    await handle.asLocator().setTimeout(fillTimeout).fill(value);
+                catch (e_6) {
+                    env_6.error = e_6;
+                    env_6.hasError = true;
+                }
+                finally {
+                    __disposeResources(env_6);
                 }
             }
-        }
-        catch (error) {
-            handleActionError(error, uid);
-        }
+        });
+        return { result };
     }
-    catch (e_6) {
-        env_6.error = e_6;
-        env_6.hasError = true;
-    }
-    finally {
-        __disposeResources(env_6);
+    catch (error) {
+        if (!currentUid) {
+            throw error;
+        }
+        await handleActionError(error, currentUid, page);
+        return { interruptedUid: currentUid };
     }
 }
-export const fill = definePageTool({
+export const fill = definePageTool(() => ({
     name: 'fill',
     description: `Type text into an input, text area or select an option from a <select> element.`,
     annotations: {
@@ -356,20 +435,22 @@ export const fill = definePageTool({
         includeSnapshot: includeSnapshotSchema,
     },
     blockedByDialog: true,
+    concurrency: 'page',
     verifyFilesSchema: {},
-    handler: async (request, response, context) => {
-        const page = request.page;
-        const result = await page.waitForEventsAfterAction(async () => {
-            await fillFormElement(request.params.uid, request.params.value, context, page);
-        });
+    handler: async (request, response) => {
+        const { result } = await fillFormElements([{ uid: request.params.uid, value: request.params.value }], request.page);
+        if (!result) {
+            response.appendResponseLine(`The element was filled out and it opened a dialog.`);
+            return;
+        }
         response.appendResponseLine(`Successfully filled out the element`);
         response.attachWaitForResult(result);
         if (request.params.includeSnapshot) {
             response.includeSnapshot();
         }
     },
-});
-export const typeText = definePageTool({
+}));
+export const typeText = definePageTool(() => ({
     name: 'type_text',
     description: `Type text using keyboard into a previously focused input`,
     annotations: {
@@ -381,20 +462,27 @@ export const typeText = definePageTool({
         submitKey: submitKeySchema,
     },
     blockedByDialog: true,
+    concurrency: 'page',
     verifyFilesSchema: {},
     handler: async (request, response) => {
         const page = request.page;
-        const result = await page.waitForEventsAfterAction(async () => {
+        const submitKey = request.params.submitKey;
+        const result = await waitForEventsAfterRawInput(page, async () => {
             await page.pptrPage.keyboard.type(request.params.text);
-            if (request.params.submitKey) {
-                await page.pptrPage.keyboard.press(request.params.submitKey);
+            if (submitKey) {
+                await page.pptrPage.keyboard.press(submitKey);
             }
         });
-        response.appendResponseLine(`Typed text "${request.params.text}${request.params.submitKey ? ` + ${request.params.submitKey}` : ''}"`);
+        const typed = `"${request.params.text}${submitKey ? ` + ${submitKey}` : ''}"`;
+        if (!result) {
+            response.appendResponseLine(`Typing text ${typed} opened a dialog.`);
+            return;
+        }
+        response.appendResponseLine(`Typed text ${typed}`);
         response.attachWaitForResult(result);
     },
-});
-export const drag = definePageTool({
+}));
+export const drag = definePageTool(() => ({
     name: 'drag',
     description: `Drag an element onto another element`,
     annotations: {
@@ -407,17 +495,22 @@ export const drag = definePageTool({
         includeSnapshot: includeSnapshotSchema,
     },
     blockedByDialog: true,
+    concurrency: 'page',
     verifyFilesSchema: {},
     handler: async (request, response) => {
         const env_7 = { stack: [], error: void 0, hasError: false };
         try {
             const fromHandle = __addDisposableResource(env_7, await request.page.getElementByUid(request.params.from_uid), false);
             const toHandle = __addDisposableResource(env_7, await request.page.getElementByUid(request.params.to_uid), false);
-            const result = await request.page.waitForEventsAfterAction(async () => {
+            const result = await waitForEventsAfterRawInput(request.page, async () => {
                 await fromHandle.drag(toHandle);
                 await new Promise(resolve => setTimeout(resolve, 50));
                 await toHandle.drop(fromHandle);
             });
+            if (!result) {
+                response.appendResponseLine(`The element was dragged and it opened a dialog.`);
+                return;
+            }
             response.appendResponseLine(`Successfully dragged an element`);
             response.attachWaitForResult(result);
             if (request.params.includeSnapshot) {
@@ -432,8 +525,8 @@ export const drag = definePageTool({
             __disposeResources(env_7);
         }
     },
-});
-export const fillForm = definePageTool({
+}));
+export const fillForm = definePageTool(() => ({
     name: 'fill_form',
     description: `Fill out multiple form elements (inputs, selects, checkboxes, radios) at once. ALWAYS prefer this tool over multiple individual 'fill' or 'click' calls when interacting with forms. It is significantly faster, more reliable, and reduces turn count. Example: Fill username, password, and check "Remember Me" in one call.`,
     annotations: {
@@ -443,34 +536,40 @@ export const fillForm = definePageTool({
     schema: {
         elements: zod
             .array(
-        // eslint-disable-next-line @local/enforce-zod-schema
-        zod.object({
+        /* eslint-disable @local/enforce-zod-schema */
+        zod
+            .object({
             uid: zod.string().describe('The uid of the element to fill out'),
             value: zod
                 .string()
                 .describe('Value for the element. "true" or "false" for checkboxes and toggles, "true" for radio buttons.'),
-        }))
+        })
+            .describe('An element to fill out'))
             .describe('Elements from snapshot to fill out.'),
         includeSnapshot: includeSnapshotSchema,
     },
     blockedByDialog: true,
+    concurrency: 'page',
     verifyFilesSchema: {},
-    handler: async (request, response, context) => {
-        const page = request.page;
-        let lastResult = {};
-        for (const element of request.params.elements) {
-            lastResult = await page.waitForEventsAfterAction(async () => {
-                await fillFormElement(element.uid, element.value, context, page);
-            });
+    handler: async (request, response) => {
+        const { result, interruptedUid } = await fillFormElements(request.params.elements, request.page);
+        if (!result) {
+            // The page is blocked by a dialog, so the remaining elements cannot be
+            // filled out until it is handled.
+            const hasRemainingElements = interruptedUid !== request.params.elements.at(-1)?.uid;
+            response.appendResponseLine(`Filling out the element with uid ${interruptedUid} opened a dialog.${hasRemainingElements
+                ? ' The remaining elements were not filled out.'
+                : ''}`);
+            return;
         }
         response.appendResponseLine(`Successfully filled out the form`);
-        response.attachWaitForResult(lastResult);
+        response.attachWaitForResult(result);
         if (request.params.includeSnapshot) {
             response.includeSnapshot();
         }
     },
-});
-export const uploadFile = definePageTool({
+}));
+export const uploadFile = definePageTool(() => ({
     name: 'upload_file',
     description: 'Upload a file through a provided element.',
     annotations: {
@@ -488,6 +587,7 @@ export const uploadFile = definePageTool({
         includeSnapshot: includeSnapshotSchema,
     },
     blockedByDialog: true,
+    concurrency: 'page',
     // We do not validate file paths for remote browser instances
     // because they are on the remote host and not accessed by the MCP server.
     verifyFilesSchema: {
@@ -504,20 +604,30 @@ export const uploadFile = definePageTool({
             try {
                 await handle.uploadFile(...filePaths);
             }
-            catch {
+            catch (err) {
+                // Puppeteer rejects multiple files for any element without the
+                // `multiple` property, including chooser-opening proxy elements. Only
+                // rethrow for real file inputs; proxies fall through to the file
+                // chooser, which enforces the limit on the input it opens.
+                if (err instanceof Error &&
+                    err.message.includes('Multiple file uploads') &&
+                    (await handle.evaluate(el => el instanceof HTMLInputElement && el.type === 'file'))) {
+                    throw err;
+                }
                 // Some sites use a proxy element to trigger file upload instead of
                 // a type=file element. In this case, we want to default to
                 // Page.waitForFileChooser() and upload the file this way.
+                let fileChooser;
                 try {
-                    const [fileChooser] = await Promise.all([
+                    [fileChooser] = await Promise.all([
                         request.page.pptrPage.waitForFileChooser({ timeout: 3000 }),
                         handle.asLocator().click(),
                     ]);
-                    await fileChooser.accept(filePaths);
                 }
                 catch {
                     throw new Error(`Failed to upload file. The element could not accept the file directly, and clicking it did not trigger a file chooser.`);
                 }
+                await fileChooser.accept(filePaths);
             }
             if (request.params.includeSnapshot) {
                 response.includeSnapshot();
@@ -532,10 +642,10 @@ export const uploadFile = definePageTool({
             __disposeResources(env_8);
         }
     },
-});
-export const pressKey = definePageTool({
+}));
+export const pressKey = definePageTool(() => ({
     name: 'press_key',
-    description: `Press a key or key combination. Use this when other input methods like fill() cannot be used (e.g., keyboard shortcuts, navigation keys, or special key combinations).`,
+    description: `Press a key or key combination. Use this when other input methods like fill() cannot be used (e.g., keyboard shortcuts, navigation keys, or special key combinations). Note: On macOS, native <select> elements cannot be operated with ArrowDown/Enter via press_key; use fill() on the combobox or click() on the option instead.`,
     annotations: {
         category: ToolCategory.INPUT,
         readOnlyHint: false,
@@ -543,16 +653,17 @@ export const pressKey = definePageTool({
     schema: {
         key: zod
             .string()
+            .transform(zodTransform(parseKey))
             .describe('A key or a combination (e.g., "Enter", "Control+A", "Control++", "Control+Shift+R"). Modifiers: Control, Shift, Alt, Meta'),
         includeSnapshot: includeSnapshotSchema,
     },
     blockedByDialog: true,
+    concurrency: 'page',
     verifyFilesSchema: {},
     handler: async (request, response) => {
         const page = request.page;
-        const tokens = parseKey(request.params.key);
-        const [key, ...modifiers] = tokens;
-        const result = await page.waitForEventsAfterAction(async () => {
+        const [key, ...modifiers] = request.params.key;
+        const result = await waitForEventsAfterRawInput(page, async () => {
             const heldModifiers = [];
             try {
                 for (const modifier of modifiers) {
@@ -570,11 +681,16 @@ export const pressKey = definePageTool({
                 }
             }
         });
-        response.appendResponseLine(`Successfully pressed key: ${request.params.key}`);
+        const keys = [...modifiers, key].join('+');
+        if (!result) {
+            response.appendResponseLine(`Pressing the key ${keys} opened a dialog.`);
+            return;
+        }
+        response.appendResponseLine(`Successfully pressed key: ${keys}`);
         response.attachWaitForResult(result);
         if (request.params.includeSnapshot) {
             response.includeSnapshot();
         }
     },
-});
+}));
 //# sourceMappingURL=input.js.map

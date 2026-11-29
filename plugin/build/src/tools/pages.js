@@ -5,9 +5,10 @@
  */
 import { zod } from '../third_party/index.js';
 import { logger } from '../utils/logger.js';
+import { validateUrl } from '../utils/url.js';
 import { ToolCategory } from './categories.js';
 import { CLOSE_PAGE_ERROR, definePageTool, defineTool, timeoutSchema, } from './ToolDefinition.js';
-export const listPages = defineTool(args => {
+export const listPages = defineTool((args) => {
     return {
         name: 'list_pages',
         description: `Get a list of pages${args?.categoryExtensions ? ' including extension service workers' : ''} open in the browser.`,
@@ -17,6 +18,7 @@ export const listPages = defineTool(args => {
         },
         schema: {},
         blockedByDialog: false,
+        concurrency: 'exclusive',
         verifyFilesSchema: {},
         handler: async (_request, response) => {
             response.setIncludePages(true);
@@ -25,7 +27,7 @@ export const listPages = defineTool(args => {
         },
     };
 });
-export const selectPage = defineTool({
+export const selectPage = defineTool((args) => ({
     name: 'select_page',
     description: `Select a page as a context for future tool calls.`,
     annotations: {
@@ -35,16 +37,18 @@ export const selectPage = defineTool({
     schema: {
         pageId: zod
             .number()
-            .describe(`The ID of the page to select. Call ${listPages().name} to get available pages.`),
+            .describe(`The ID of the page to select. Call ${listPages(args).name} to get available pages.`),
         bringToFront: zod
             .boolean()
             .optional()
             .describe('Whether to focus the page and bring it to the top.'),
     },
     blockedByDialog: false,
+    concurrency: 'exclusive',
     verifyFilesSchema: {},
     handler: async (request, response, context) => {
         const page = context.getPageById(request.params.pageId);
+        await page.init({ emulateFocus: true });
         context.selectPage(page);
         response.setIncludePages(true);
         response.setListThirdPartyDeveloperTools();
@@ -53,8 +57,8 @@ export const selectPage = defineTool({
             await page.pptrPage.bringToFront();
         }
     },
-});
-export const closePage = defineTool({
+}));
+export const closePage = defineTool(() => ({
     name: 'close_page',
     description: `Closes the page by its index. The last open page cannot be closed.`,
     annotations: {
@@ -67,6 +71,7 @@ export const closePage = defineTool({
             .describe('The ID of the page to close. Call list_pages to list pages.'),
     },
     blockedByDialog: false,
+    concurrency: 'exclusive',
     verifyFilesSchema: {},
     handler: async (request, response, context) => {
         try {
@@ -83,44 +88,92 @@ export const closePage = defineTool({
         response.setIncludePages(true);
         response.setListThirdPartyDeveloperTools();
     },
-});
-export const newPage = defineTool(() => {
+}));
+export const newPage = defineTool((args) => {
     return {
         name: 'new_page',
-        description: `Open a new tab and load a URL. Use project URL if not specified otherwise.`,
+        description: `Open a new tab and load a URL. Use project URL if not specified otherwise.${args?.backgroundNewPages ? ' The tab always opens in the background.' : ''}`,
         annotations: {
             category: ToolCategory.NAVIGATION,
             readOnlyHint: false,
         },
         schema: {
             url: zod.string().describe('URL to load in a new page.'),
-            background: zod
-                .boolean()
-                .optional()
-                .describe('Whether to open the page in the background without bringing it to the front. Default is false (foreground).'),
+            // With --backgroundNewPages the server decides, so the model is not offered the choice.
+            ...(args?.backgroundNewPages
+                ? {}
+                : {
+                    background: zod
+                        .boolean()
+                        .optional()
+                        .describe('Whether to open the page in the background without bringing it to the front. Default is false (foreground).'),
+                }),
             isolatedContext: zod
                 .string()
                 .optional()
                 .describe('If specified, the page is created in an isolated browser context with the given name. ' +
                 'Pages in the same browser context share cookies and storage. ' +
-                'Pages in different browser contexts are fully isolated.'),
+                'Pages in different browser contexts are fully isolated (useful for clean-slate testing of cookies and authentication).'),
             ...timeoutSchema,
         },
         blockedByDialog: false,
+        concurrency: 'exclusive',
         verifyFilesSchema: {},
         handler: async (request, response, context) => {
-            const page = await context.newPage(request.params.background, request.params.isolatedContext);
-            await page.waitForEventsAfterAction(async () => {
-                await page.pptrPage.goto(request.params.url, {
-                    timeout: request.params.timeout,
-                });
-            }, { timeout: request.params.timeout });
+            validateUrl(request.params.url, {
+                javascriptEvaluation: args?.javascriptEvaluation,
+                categoryExtensions: args?.categoryExtensions,
+                fileNavigations: args?.fileNavigations,
+            });
+            let previousPage;
+            try {
+                previousPage = context.getSelectedMcpPage();
+            }
+            catch {
+                // Nothing is selected, so there is no selection to restore on failure.
+            }
+            const page = await context.newPage(args?.backgroundNewPages
+                ? true
+                : request.params.background, request.params.isolatedContext);
+            response.includeConsoleErrorsFrom(page);
+            try {
+                await page.waitForEventsAfterAction(async () => {
+                    await page.pptrPage.goto(request.params.url, {
+                        timeout: request.params.timeout,
+                    });
+                }, { timeout: request.params.timeout });
+            }
+            catch (error) {
+                // A dialog-blocked load stays open for handle_dialog. Otherwise cleanup is
+                // best-effort: the navigation error is always what gets rethrown.
+                if (page.getDialog()) {
+                    response.setIncludePages(true);
+                }
+                else {
+                    try {
+                        if (previousPage && !previousPage.isClosed()) {
+                            context.selectPage(previousPage);
+                        }
+                    }
+                    catch {
+                        // Keep the new tab selected.
+                    }
+                    try {
+                        await context.closePage(page.id);
+                    }
+                    catch {
+                        // The tab survived, so list pages to tell the caller its pageId.
+                        response.setIncludePages(true);
+                    }
+                }
+                throw error;
+            }
             response.setIncludePages(true);
             response.setListThirdPartyDeveloperTools();
         },
     };
 });
-export const navigatePage = definePageTool(() => {
+export const navigatePage = definePageTool((args) => {
     return {
         name: 'navigate_page',
         description: `Go to a URL, or back, forward, or reload. Use project URL if not specified otherwise.`,
@@ -142,13 +195,18 @@ export const navigatePage = definePageTool(() => {
                 .enum(['accept', 'dismiss'])
                 .optional()
                 .describe('Whether to auto accept or beforeunload dialogs triggered by this navigation. Default is accept.'),
-            initScript: zod
-                .string()
-                .optional()
-                .describe('A JavaScript script to be executed on each new document before any other scripts for the next navigation.'),
+            ...(args?.javascriptEvaluation !== false
+                ? {
+                    initScript: zod
+                        .string()
+                        .optional()
+                        .describe('A JavaScript script to be executed on each new document before any other scripts for the next navigation.'),
+                }
+                : {}),
             ...timeoutSchema,
         },
         blockedByDialog: false,
+        concurrency: 'page',
         verifyFilesSchema: {},
         handler: async (request, response) => {
             const page = request.page;
@@ -160,6 +218,13 @@ export const navigatePage = definePageTool(() => {
             }
             if (!request.params.type) {
                 request.params.type = 'url';
+            }
+            if (request.params.url) {
+                validateUrl(request.params.url, {
+                    javascriptEvaluation: args?.javascriptEvaluation,
+                    categoryExtensions: args?.categoryExtensions,
+                    fileNavigations: args?.fileNavigations,
+                });
             }
             let initScriptId;
             if (request.params.initScript) {
@@ -237,18 +302,19 @@ export const navigatePage = definePageTool(() => {
         },
     };
 });
-export const resizePage = definePageTool({
+export const resizePage = definePageTool(() => ({
     name: 'resize_page',
-    description: `Resizes the page's window so that the page has specified dimension`,
+    description: 'Requests the specified page dimensions. Chrome may enforce a minimum window size, so the resulting page dimensions can differ from the requested values.',
     annotations: {
         category: ToolCategory.EMULATION,
         readOnlyHint: false,
     },
     schema: {
-        width: zod.number().describe('Page width'),
-        height: zod.number().describe('Page height'),
+        width: zod.number().int().positive().describe('Page width'),
+        height: zod.number().int().positive().describe('Page height'),
     },
     blockedByDialog: false,
+    concurrency: 'exclusive',
     verifyFilesSchema: {},
     handler: async (request, response) => {
         const page = request.page;
@@ -274,8 +340,8 @@ export const resizePage = definePageTool({
         });
         response.setIncludePages(true);
     },
-});
-export const handleDialog = definePageTool({
+}));
+export const handleDialog = definePageTool(() => ({
     name: 'handle_dialog',
     description: `If a browser dialog was opened, use this command to handle it`,
     annotations: {
@@ -292,6 +358,7 @@ export const handleDialog = definePageTool({
             .describe('Optional prompt text to enter into the dialog.'),
     },
     blockedByDialog: false,
+    concurrency: 'page',
     verifyFilesSchema: {},
     handler: async (request, response) => {
         const page = request.page;
@@ -326,8 +393,8 @@ export const handleDialog = definePageTool({
         page.clearDialog();
         response.setIncludePages(true);
     },
-});
-export const getTabId = definePageTool({
+}));
+export const getTabId = definePageTool(() => ({
     name: 'get_tab_id',
     description: `Get the tab ID of the page`,
     annotations: {
@@ -337,6 +404,7 @@ export const getTabId = definePageTool({
     },
     schema: {},
     blockedByDialog: false,
+    concurrency: 'page',
     verifyFilesSchema: {},
     handler: async (request, response) => {
         const page = request.page;
@@ -344,5 +412,5 @@ export const getTabId = definePageTool({
         response.setTabId(tabId);
         response.appendResponseLine(`Tab ID: ${tabId}`);
     },
-});
+}));
 //# sourceMappingURL=pages.js.map

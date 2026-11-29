@@ -59,6 +59,7 @@ import { logger } from './logger.js';
 export class WaitForHelper {
     #abortController = new AbortController();
     #page;
+    #publicPage;
     #stableDomTimeout;
     #stableDomFor;
     #expectNavigationIn;
@@ -67,12 +68,15 @@ export class WaitForHelper {
     /** Track all dialogs as they pause the renderer. */
     #dialogDetected = false;
     #initialUrl;
+    #loadedNewDocument = false;
+    #openedPages = new Set();
     constructor(page, cpuTimeoutMultiplier, networkTimeoutMultiplier) {
         this.#stableDomTimeout = 3000 * cpuTimeoutMultiplier;
         this.#stableDomFor = 100 * cpuTimeoutMultiplier;
         this.#expectNavigationIn = 100 * cpuTimeoutMultiplier;
         this.#navigationTimeout = 3000 * networkTimeoutMultiplier;
         this.#page = page;
+        this.#publicPage = page;
         this.#initialUrl = page.url();
     }
     /**
@@ -85,7 +89,7 @@ export class WaitForHelper {
         try {
             // Bound the setup evaluation against the stable-DOM timeout. Without this
             // cap a paused renderer (e.g. an open dialog) would make evaluateHandle
-            // hang until protocolTimeout (default 180s) while the tool mutex is held.
+            // hang until protocolTimeout (default 180s) inside the context queue.
             const stableDomObserver = __addDisposableResource(env_1, await Promise.race([
                 this.#page.evaluateHandle(timeout => {
                     let timeoutId;
@@ -126,7 +130,7 @@ export class WaitForHelper {
                     // Ignored cleanup errors
                 }
             });
-            return Promise.race([
+            return await Promise.race([
                 stableDomObserver.evaluate(async (observer) => {
                     return await observer.resolver.promise;
                 }),
@@ -144,6 +148,9 @@ export class WaitForHelper {
         }
     }
     timeout(time) {
+        if (this.#abortController.signal.aborted) {
+            return Promise.resolve();
+        }
         return new Promise(res => {
             const id = setTimeout(res, time);
             this.#abortController.signal.addEventListener('abort', () => {
@@ -158,15 +165,12 @@ export class WaitForHelper {
         }
         const dialogHandler = (dialog) => {
             this.#dialogDetected = true;
-            if (!options?.handleDialog) {
-                return;
-            }
             let actionToTake;
-            if (typeof options.handleDialog === 'object') {
+            if (typeof options?.handleDialog === 'object') {
                 actionToTake = options.handleDialog[dialog.type()];
             }
             else {
-                actionToTake = options.handleDialog;
+                actionToTake = options?.handleDialog;
             }
             if (actionToTake) {
                 this.#dialogHandled = true;
@@ -180,14 +184,39 @@ export class WaitForHelper {
                     void dialog.accept(actionToTake);
                 }
             }
+            else {
+                this.#abortController.abort(new Error('Action interrupted by a dialog'));
+            }
         };
         this.#page.on('dialog', dialogHandler);
         this.#abortController.signal.addEventListener('abort', () => {
             this.#page.off('dialog', dialogHandler);
         });
+        const popupHandler = (page) => {
+            if (page) {
+                this.#openedPages.add(page.target());
+            }
+        };
+        this.#publicPage.on('popup', popupHandler);
+        this.#abortController.signal.addEventListener('abort', () => {
+            this.#publicPage.off('popup', popupHandler);
+        });
+        // CDP reports each new document the main frame commits, a reload or a
+        // back/forward cache restore included, with `Page.frameNavigated`, while
+        // a same-document navigation comes as `Page.navigatedWithinDocument`.
+        const frameNavigatedHandler = (event) => {
+            if (!event.frame.parentId) {
+                this.#loadedNewDocument = true;
+            }
+        };
+        const client = this.#page._client();
+        client.on('Page.frameNavigated', frameNavigatedHandler);
+        this.#abortController.signal.addEventListener('abort', () => {
+            client.off('Page.frameNavigated', frameNavigatedHandler);
+        });
         // A scoped AbortController used to clean up navigation probe listeners.
         // When aborted (either after navigation detection finishes or if this.#abortController
-        // aborts), it removes the CDP Page.frameStartedNavigating listener and automatically
+        // aborts), it removes CDP navigation probe listeners and automatically
         // detaches the abort listener from this.#abortController.signal.
         const navigationAbortController = new AbortController();
         const navigationStartedResolvers = Promise.withResolvers();
@@ -201,11 +230,22 @@ export class WaitForHelper {
             }
             navigationStartedResolvers.resolve(true);
         };
+        const requestedNavigationListener = (event) => {
+            if (event.frameId === this.#page.mainFrame()._id) {
+                navigationStartedResolvers.resolve(true);
+            }
+        };
         this.#page._client().on('Page.frameStartedNavigating', navigationListener);
+        this.#page
+            ._client()
+            .on('Page.frameRequestedNavigation', requestedNavigationListener);
         navigationAbortController.signal.addEventListener('abort', () => {
             this.#page
                 ._client()
                 .off('Page.frameStartedNavigating', navigationListener);
+            this.#page
+                ._client()
+                .off('Page.frameRequestedNavigation', requestedNavigationListener);
         });
         this.#abortController.signal.addEventListener('abort', () => {
             navigationStartedResolvers.resolve(false);
@@ -217,7 +257,7 @@ export class WaitForHelper {
         // If no navigation occurs, this.#abortController will cancel it in the finally block.
         const navigationFinished = this.#page
             .waitForNavigation({
-            timeout: options?.timeout ?? this.#navigationTimeout,
+            timeout: 0,
             signal: this.#abortController.signal,
             ignoreSameDocumentNavigation: true,
         })
@@ -233,7 +273,7 @@ export class WaitForHelper {
             logger?.(error);
         });
         try {
-            await action();
+            await action(this.#abortController.signal);
         }
         catch (error) {
             // Clear up pending promises
@@ -253,7 +293,10 @@ export class WaitForHelper {
             // Only await navigation if one was actually initiated; otherwise, the
             // pending waitForNavigation promise will be cancelled when this.#abortController aborts.
             if (navigationStarted) {
-                await navigationFinished;
+                await Promise.race([
+                    navigationFinished,
+                    this.timeout(options?.timeout ?? this.#navigationTimeout),
+                ]);
             }
             if (this.#dialogDetected) {
                 return this.#getResult();
@@ -275,10 +318,11 @@ export class WaitForHelper {
     #getResult() {
         const urlAfterAction = this.#page.url();
         return {
-            ...(urlAfterAction !== this.#initialUrl
+            ...(urlAfterAction !== this.#initialUrl || this.#loadedNewDocument
                 ? { navigatedToUrl: urlAfterAction }
                 : {}),
             dialogHandled: this.#dialogHandled,
+            ...(this.#openedPages.size ? { openedPages: this.#openedPages } : {}),
         };
     }
 }

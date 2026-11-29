@@ -6,6 +6,7 @@
 import { zod } from '../third_party/index.js';
 import { ToolCategory } from './categories.js';
 import { definePageTool } from './ToolDefinition.js';
+import { GET_CONSOLE_MESSAGE_TOOL_NAME, LIST_CONSOLE_MESSAGES_TOOL_NAME, } from './toolNames.js';
 const FILTERABLE_MESSAGE_TYPES = [
     'log',
     'debug',
@@ -28,11 +29,10 @@ const FILTERABLE_MESSAGE_TYPES = [
     'verbose',
     'issue',
 ];
-const LIST_CONSOLE_MESSAGES_TOOL_NAME = 'list_console_messages';
-export const listConsoleMessages = definePageTool(cliArgs => {
+export const listConsoleMessages = definePageTool((cliArgs) => {
     return {
         name: LIST_CONSOLE_MESSAGES_TOOL_NAME,
-        description: `List all console messages for the target page since the last navigation.${cliArgs?.categoryExtensions ? ' This includes console messages originating from extensions content scripts.' : ''}`,
+        description: `List all console messages for the target page since the last navigation.${cliArgs.categoryExtensions ? ' This includes console messages originating from extensions content scripts.' : ''}`,
         annotations: {
             category: ToolCategory.DEBUGGING,
             readOnlyHint: true,
@@ -49,7 +49,7 @@ export const listConsoleMessages = definePageTool(cliArgs => {
                 .int()
                 .min(0)
                 .optional()
-                .describe('Page number to return (0-based). When omitted, returns the first page.'),
+                .describe('Page number to return (0-based). When omitted, returns the first page. Ignored unless pageSize is set.'),
             types: zod
                 .array(zod.enum(FILTERABLE_MESSAGE_TYPES))
                 .optional()
@@ -58,18 +58,23 @@ export const listConsoleMessages = definePageTool(cliArgs => {
                 .boolean()
                 .default(false)
                 .optional()
-                .describe('Set to true to return the preserved messages over the last 3 navigations.'),
+                .describe(`Set to true to return the preserved messages over the last ${cliArgs.maxNavigationSaved} navigations.`),
             includeStackTraces: zod
                 .boolean()
                 .default(false)
                 .optional()
                 .describe('Set to true to include the stack trace for each message when available. Increases the response size.'),
-            serviceWorkerId: zod
-                .string()
-                .optional()
-                .describe('Filter messages to only return messages of the specified service worker.'),
+            ...(cliArgs.categoryExtensions
+                ? {
+                    serviceWorkerId: zod
+                        .string()
+                        .optional()
+                        .describe('Filter messages by the service worker ID shown by list_pages (sw-N).'),
+                }
+                : {}),
         },
         blockedByDialog: false,
+        concurrency: 'page',
         verifyFilesSchema: {},
         handler: async (request, response) => {
             response.setIncludeConsoleData(true, {
@@ -83,8 +88,8 @@ export const listConsoleMessages = definePageTool(cliArgs => {
         },
     };
 });
-export const getConsoleMessage = definePageTool({
-    name: 'get_console_message',
+export const getConsoleMessage = definePageTool((cliArgs) => ({
+    name: GET_CONSOLE_MESSAGE_TOOL_NAME,
     description: `Gets a console message by its ID. You can get all messages by calling ${LIST_CONSOLE_MESSAGES_TOOL_NAME}.`,
     annotations: {
         category: ToolCategory.DEBUGGING,
@@ -93,12 +98,25 @@ export const getConsoleMessage = definePageTool({
     schema: {
         msgid: zod
             .number()
-            .describe('The msgid of a console message on the page from the listed console messages'),
+            .describe(cliArgs.categoryExtensions
+            ? 'The msgid of a console message from list_console_messages: for the page, or for the service worker when serviceWorkerId is set.'
+            : 'The msgid of a console message on the page from the listed console messages'),
+        ...(cliArgs.categoryExtensions
+            ? {
+                serviceWorkerId: zod
+                    .string()
+                    .optional()
+                    .describe('Get the message from the service worker with this ID shown by list_pages (sw-N) instead of the page. pageId is ignored when set. Stack traces are not available for service worker messages.'),
+            }
+            : {}),
     },
     blockedByDialog: false,
+    concurrency: 'page',
     verifyFilesSchema: {},
     handler: async (request, response) => {
-        response.attachConsoleMessage(request.params.msgid);
+        response.attachConsoleMessage(request.params.msgid, {
+            serviceWorkerId: request.params.serviceWorkerId,
+        });
     },
-});
+}));
 //# sourceMappingURL=console.js.map

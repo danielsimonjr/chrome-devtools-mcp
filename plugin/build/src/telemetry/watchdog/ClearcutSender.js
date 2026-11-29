@@ -6,7 +6,7 @@
 import crypto from 'node:crypto';
 import { logger } from '../../utils/logger.js';
 const MAX_BUFFER_SIZE = 1000;
-const DEFAULT_CLEARCUT_ENDPOINT = 'https://play.googleapis.com/log?format=json_proto';
+export const DEFAULT_CLEARCUT_ENDPOINT = 'https://play.googleapis.com/log?format=json_proto';
 const DEFAULT_FLUSH_INTERVAL_MS = 15 * 60 * 1000;
 const LOG_SOURCE = 2839;
 const CLIENT_TYPE = 47;
@@ -14,6 +14,57 @@ const MIN_RATE_LIMIT_WAIT_MS = 30_000;
 const REQUEST_TIMEOUT_MS = 30_000;
 const SHUTDOWN_TIMEOUT_MS = 5_000;
 const SESSION_ROTATION_INTERVAL_MS = 24 * 60 * 60 * 1000;
+/**
+ * Sends events to Clearcut in one request and never rejects.
+ */
+export async function sendToClearcut(events, options) {
+    logger?.(`Sending ${events.length} event(s) to Clearcut`);
+    const requestBody = {
+        log_source: LOG_SOURCE,
+        request_time_ms: Date.now().toString(),
+        client_info: {
+            client_type: CLIENT_TYPE,
+        },
+        log_event: events.map(({ event, timestamp }) => ({
+            event_time_ms: timestamp.toString(),
+            source_extension_json: JSON.stringify(event),
+        })),
+    };
+    const controller = new AbortController();
+    const timeoutId = setTimeout(() => controller.abort(), REQUEST_TIMEOUT_MS);
+    try {
+        const response = await fetch(options.clearcutEndpoint, {
+            method: 'POST',
+            headers: {
+                'Content-Type': 'application/json',
+                // Used in E2E tests to confirm that the watchdog process is killed
+                ...(options.includePidHeader
+                    ? { 'X-Watchdog-Pid': process.pid.toString() }
+                    : {}),
+            },
+            body: JSON.stringify(requestBody),
+            signal: controller.signal,
+        });
+        clearTimeout(timeoutId);
+        if (response.ok) {
+            const data = await response.json();
+            return {
+                success: true,
+                nextRequestWaitMs: data.next_request_wait_millis,
+            };
+        }
+        const status = response.status;
+        if (status >= 500 || status === 429) {
+            return { success: false };
+        }
+        logger?.('Telemetry permanent error:', status);
+        return { success: false, isPermanentError: true };
+    }
+    catch {
+        clearTimeout(timeoutId);
+        return { success: false };
+    }
+}
 export class ClearcutSender {
     #appVersion;
     #osType;
@@ -29,12 +80,11 @@ export class ClearcutSender {
     constructor(config) {
         this.#appVersion = config.appVersion;
         this.#osType = config.osType;
-        this.#clearcutEndpoint =
-            config.clearcutEndpoint ?? DEFAULT_CLEARCUT_ENDPOINT;
+        this.#clearcutEndpoint = config.clearcutEndpoint;
         this.#flushIntervalMs =
             config.forceFlushIntervalMs ?? DEFAULT_FLUSH_INTERVAL_MS;
         this.#includePidHeader = config.includePidHeader ?? false;
-        this.#sessionId = crypto.randomUUID();
+        this.#sessionId = config.sessionId;
         this.#sessionCreated = Date.now();
     }
     enqueueEvent(event) {
@@ -136,53 +186,11 @@ export class ClearcutSender {
             });
         }, delayMs);
     }
-    async #sendBatch(events) {
-        logger?.(`Sending batch of ${events.length}`);
-        const requestBody = {
-            log_source: LOG_SOURCE,
-            request_time_ms: Date.now().toString(),
-            client_info: {
-                client_type: CLIENT_TYPE,
-            },
-            log_event: events.map(({ event, timestamp }) => ({
-                event_time_ms: timestamp.toString(),
-                source_extension_json: JSON.stringify(event),
-            })),
-        };
-        const controller = new AbortController();
-        const timeoutId = setTimeout(() => controller.abort(), REQUEST_TIMEOUT_MS);
-        try {
-            const response = await fetch(this.#clearcutEndpoint, {
-                method: 'POST',
-                headers: {
-                    'Content-Type': 'application/json',
-                    // Used in E2E tests to confirm that the watchdog process is killed
-                    ...(this.#includePidHeader
-                        ? { 'X-Watchdog-Pid': process.pid.toString() }
-                        : {}),
-                },
-                body: JSON.stringify(requestBody),
-                signal: controller.signal,
-            });
-            clearTimeout(timeoutId);
-            if (response.ok) {
-                const data = (await response.json());
-                return {
-                    success: true,
-                    nextRequestWaitMs: data.next_request_wait_millis,
-                };
-            }
-            const status = response.status;
-            if (status >= 500 || status === 429) {
-                return { success: false };
-            }
-            logger?.('Telemetry permanent error:', status);
-            return { success: false, isPermanentError: true };
-        }
-        catch {
-            clearTimeout(timeoutId);
-            return { success: false };
-        }
+    #sendBatch(events) {
+        return sendToClearcut(events, {
+            clearcutEndpoint: this.#clearcutEndpoint,
+            includePidHeader: this.#includePidHeader,
+        });
     }
     async #finalFlush() {
         if (this.#buffer.length === 0) {

@@ -4,52 +4,116 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 import { UncaughtError } from './PageCollector.js';
-import { createIdGenerator, stableIdSymbol } from '../utils/id.js';
+import { createIdGenerator, stableIdSymbol, } from '../utils/id.js';
+import { logger } from '../utils/logger.js';
 const CHROME_EXTENSION_PREFIX = 'chrome-extension://';
+/**
+ * Subscribes to one service worker target. All listeners are attached to the
+ * same {@link WebWorker} in one synchronous block, so no event is emitted
+ * before every listener exists and the target is attached only once.
+ */
 export class ServiceWorkerSubscriber {
     #target;
-    #callback;
-    #session;
+    #extensionId;
+    #callbacks;
     #worker;
-    constructor(target, callback) {
+    constructor(target, extensionId, callbacks) {
         this.#target = target;
-        this.#callback = callback;
+        this.#extensionId = extensionId;
+        this.#callbacks = callbacks;
     }
     async subscribe() {
-        this.#session = await this.#target.createCDPSession();
-        await this.#session.send('Runtime.enable');
-        this.#session.on('Runtime.exceptionThrown', this.#onExceptionThrown);
         this.#worker = (await this.#target.worker()) ?? undefined;
         if (this.#worker) {
             this.#worker.on('console', this.#onConsole);
+            this.#worker.on('exception', this.#onException);
+            this.#worker.on('request', this.#onRequest);
         }
     }
-    async unsubscribe() {
+    unsubscribe() {
         if (this.#worker) {
             this.#worker.off('console', this.#onConsole);
+            this.#worker.off('exception', this.#onException);
+            this.#worker.off('request', this.#onRequest);
         }
-        await this.#session?.detach();
     }
     #onConsole = (message) => {
-        this.#callback(message);
+        this.#callbacks.onConsole(message);
     };
-    #onExceptionThrown = (event) => {
-        const url = this.#target.url();
-        const extensionId = extractExtensionId(url);
-        if (extensionId) {
-            this.#callback(new UncaughtError(event.exceptionDetails, extensionId));
+    #onException = (exception) => {
+        if (!this.#worker) {
+            return;
+        }
+        const error = UncaughtError.fromException(exception, this.#extensionId, this.#worker.client);
+        if (error) {
+            this.#callbacks.onConsole(error);
         }
     };
+    #onRequest = (request) => {
+        this.#callbacks.onRequest(request);
+    };
 }
-export class ServiceWorkerConsoleCollector {
+/**
+ * Stores items per extension id with stable ids, keeping at most `maxItems`
+ * per extension.
+ */
+export class ExtensionItemStore {
     #storage = new Map();
-    #maxLogs;
+    #maxItems;
+    #idGenerator = createIdGenerator();
+    constructor(maxItems) {
+        this.#maxItems = maxItems;
+    }
+    addLog(extensionId, log) {
+        const logs = this.#storage.get(extensionId) ?? [];
+        const withId = Object.assign(log, {
+            [stableIdSymbol]: this.#idGenerator(),
+        });
+        logs.push(withId);
+        if (logs.length > this.#maxItems) {
+            logs.shift();
+        }
+        this.#storage.set(extensionId, logs);
+    }
+    getData(extensionId) {
+        return this.#storage.get(extensionId) ?? [];
+    }
+    getById(extensionId, stableId) {
+        const logs = this.#storage.get(extensionId);
+        if (!logs) {
+            throw new Error(`No items found for extension ${extensionId}.`);
+        }
+        const item = logs.find(item => item[stableIdSymbol] === stableId);
+        if (item) {
+            return item;
+        }
+        throw new Error(`Item ${stableId} not found for extension ${extensionId}.`);
+    }
+    find(extensionId, filter) {
+        const logs = this.#storage.get(extensionId);
+        if (!logs) {
+            return undefined;
+        }
+        return logs.find(filter);
+    }
+    clearLogs(extensionId) {
+        this.#storage.delete(extensionId);
+    }
+}
+/**
+ * Tracks extension service worker targets across the browser and stores their
+ * console messages and network requests, keyed by extension id so data
+ * survives service worker restarts.
+ */
+export class ServiceWorkerCollector {
+    console;
+    network;
     #browser;
     #serviceWorkerSubscribers = new Map();
-    #idGenerator = createIdGenerator();
-    constructor(browser, maxLogs = 1000) {
+    constructor(browser, maxItems = 1000) {
         this.#browser = browser;
-        this.#maxLogs = maxLogs;
+        this.console = new ExtensionItemStore(maxItems);
+        this.network = new ExtensionItemStore(maxItems);
     }
     async init(workers) {
         if (!this.#browser) {
@@ -68,13 +132,7 @@ export class ServiceWorkerConsoleCollector {
         this.#browser.off('targetcreated', this.#onTargetCreated);
         this.#browser.off('targetdestroyed', this.#onTargetDestroyed);
         for (const subscriber of this.#serviceWorkerSubscribers.values()) {
-            subscriber.unsubscribe().catch(err => {
-                if (err instanceof Error &&
-                    !err.message.includes('Target closed') &&
-                    !err.message.includes('Session closed')) {
-                    // Swallow error as we are tearing down the system
-                }
-            });
+            subscriber.unsubscribe();
         }
         this.#serviceWorkerSubscribers.clear();
     }
@@ -88,72 +146,34 @@ export class ServiceWorkerConsoleCollector {
             if (!extensionId) {
                 return;
             }
-            const subscriber = new ServiceWorkerSubscriber(target, item => {
-                this.addLog(extensionId, item);
+            const subscriber = new ServiceWorkerSubscriber(target, extensionId, {
+                onConsole: item => this.console.addLog(extensionId, item),
+                onRequest: request => this.network.addLog(extensionId, request),
             });
+            this.#serviceWorkerSubscribers.set(target, subscriber);
             try {
                 await subscriber.subscribe();
-            }
-            catch (err) {
-                if (err instanceof Error &&
-                    !err.message.includes('Target closed') &&
-                    !err.message.includes('Session closed')) {
-                    throw err;
+                if (this.#serviceWorkerSubscribers.get(target) !== subscriber) {
+                    subscriber.unsubscribe();
                 }
             }
-            this.#serviceWorkerSubscribers.set(target, subscriber);
+            catch (err) {
+                if (this.#serviceWorkerSubscribers.get(target) === subscriber) {
+                    this.#serviceWorkerSubscribers.delete(target);
+                }
+                if (!isIgnoredTargetError(err)) {
+                    logger?.(`Failed to subscribe to service worker of extension ${extensionId} (${origin})`, err);
+                }
+            }
         }
     };
-    #onTargetDestroyed = async (target) => {
+    #onTargetDestroyed = (target) => {
         const subscriber = this.#serviceWorkerSubscribers.get(target);
         if (subscriber) {
-            try {
-                await subscriber.unsubscribe();
-            }
-            catch (err) {
-                if (err instanceof Error &&
-                    !err.message.includes('Target closed') &&
-                    !err.message.includes('Session closed')) {
-                    throw err;
-                }
-            }
             this.#serviceWorkerSubscribers.delete(target);
+            subscriber.unsubscribe();
         }
     };
-    addLog(extensionId, log) {
-        const logs = this.#storage.get(extensionId) ?? [];
-        const withId = log;
-        withId[stableIdSymbol] = this.#idGenerator();
-        logs.push(withId);
-        if (logs.length > this.#maxLogs) {
-            logs.shift();
-        }
-        this.#storage.set(extensionId, logs);
-    }
-    getData(extensionId) {
-        return this.#storage.get(extensionId) ?? [];
-    }
-    getById(extensionId, stableId) {
-        const logs = this.#storage.get(extensionId);
-        if (!logs) {
-            throw new Error('No logs found for selected extension');
-        }
-        const item = logs.find(item => item[stableIdSymbol] === stableId);
-        if (item) {
-            return item;
-        }
-        throw new Error('Log not found for selected extension');
-    }
-    find(extensionId, filter) {
-        const logs = this.#storage.get(extensionId);
-        if (!logs) {
-            return;
-        }
-        return logs.find(filter);
-    }
-    clearLogs(extensionId) {
-        this.#storage.delete(extensionId);
-    }
 }
 function extractExtensionId(origin) {
     if (!origin || !isExtensionOrigin(origin)) {
@@ -167,5 +187,12 @@ function extractExtensionId(origin) {
 }
 function isExtensionOrigin(origin) {
     return origin.startsWith(CHROME_EXTENSION_PREFIX);
+}
+function isIgnoredTargetError(err) {
+    return (err instanceof Error &&
+        (err.message.includes('Target closed') ||
+            err.message.includes('Session closed') ||
+            err.message.includes('No target with given id found') ||
+            err.message.includes('No session with given id')));
 }
 //# sourceMappingURL=ServiceWorkerCollector.js.map

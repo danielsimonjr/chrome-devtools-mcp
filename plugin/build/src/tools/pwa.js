@@ -4,8 +4,16 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 import { zod } from '../third_party/index.js';
+import { validateUrl } from '../utils/url.js';
 import { ToolCategory } from './categories.js';
 import { defineTool } from './ToolDefinition.js';
+function validatePwaUrl(url, args) {
+    validateUrl(url, {
+        javascriptEvaluation: args.javascriptEvaluation,
+        categoryExtensions: args.categoryExtensions,
+        fileNavigations: args.fileNavigations,
+    });
+}
 const manifestIdSchema = zod
     .string()
     .describe('The manifest ID of the web app: the resolved `id` member of its manifest. ' +
@@ -19,7 +27,7 @@ const displayModeSchema = zod
     'tab. Installs via the PWA CDP domain default to "browser" because they ' +
     'do not simulate the install dialog, so pass "standalone" to get an ' +
     'app-window experience.');
-export const installPwa = defineTool({
+export const installPwa = defineTool((args) => ({
     name: 'install_pwa',
     description: 'Installs a Progressive Web App (PWA) identified by its manifest ID. ' +
         'This installs through the PWA CDP domain without a user gesture or install ' +
@@ -38,16 +46,26 @@ export const installPwa = defineTool({
         displayMode: displayModeSchema,
     },
     blockedByDialog: false,
+    concurrency: 'exclusive',
     // We do not validate file paths for remote browser instances
     // because they are on the remote host and not accessed by the MCP server.
     verifyFilesSchema: {
         installUrlOrBundleUrl: {
             local: true,
             remote: false,
+            // May be an http(s):// or file:// signed web bundle URL handed to the
+            // browser, so allow URLs through; a plain path is still validated.
+            allowUrl: true,
         },
     },
     handler: async (request, response, context) => {
         const { manifestId, installUrlOrBundleUrl, displayMode } = request.params;
+        // Without an install URL, the browser installs from the manifest ID.
+        validatePwaUrl(manifestId, args);
+        // A plain file path is not a URL and was already confined to the roots.
+        if (installUrlOrBundleUrl && URL.canParse(installUrlOrBundleUrl)) {
+            validatePwaUrl(installUrlOrBundleUrl, args);
+        }
         await context.installPWA({
             manifestId,
             installUrlOrBundleUrl,
@@ -58,8 +76,8 @@ export const installPwa = defineTool({
             response.appendResponseLine(`Display mode set to: ${displayMode}`);
         }
     },
-});
-export const uninstallPwa = defineTool({
+}));
+export const uninstallPwa = defineTool(() => ({
     name: 'uninstall_pwa',
     description: 'Uninstalls a Progressive Web App identified by its manifest ID and ' +
         'closes any open app windows.',
@@ -71,6 +89,7 @@ export const uninstallPwa = defineTool({
         manifestId: manifestIdSchema,
     },
     blockedByDialog: false,
+    concurrency: 'exclusive',
     verifyFilesSchema: {},
     handler: async (request, response, context) => {
         const { manifestId } = request.params;
@@ -78,8 +97,8 @@ export const uninstallPwa = defineTool({
         response.appendResponseLine(`Uninstalled PWA with manifest ID: ${manifestId}`);
         response.setIncludePages(true);
     },
-});
-export const launchPwa = defineTool({
+}));
+export const launchPwa = defineTool((args) => ({
     name: 'launch_pwa',
     description: 'Launches an installed Progressive Web App using its saved display mode. ' +
         'Optionally opens a specific URL within the same app instead of the default ' +
@@ -96,15 +115,19 @@ export const launchPwa = defineTool({
             .describe('Optional URL within the app to open instead of the default start URL.'),
     },
     blockedByDialog: false,
+    concurrency: 'exclusive',
     verifyFilesSchema: {},
     handler: async (request, response, context) => {
         const { manifestId, url } = request.params;
+        if (url !== undefined) {
+            validatePwaUrl(url, args);
+        }
         const page = await context.launchPWA({ manifestId, url });
         response.appendResponseLine(`Launched PWA with manifest ID: ${manifestId} (${page.url()})`);
         response.setIncludePages(true);
     },
-});
-export const getOsAppState = defineTool({
+}));
+export const getOsAppState = defineTool(() => ({
     name: 'get_os_app_state',
     description: 'Returns the OS integration state (badge count and registered file ' +
         'handlers) for an installed web app, identified by its manifest ID.',
@@ -116,6 +139,7 @@ export const getOsAppState = defineTool({
         manifestId: manifestIdSchema,
     },
     blockedByDialog: false,
+    concurrency: 'exclusive',
     verifyFilesSchema: {},
     handler: async (request, response, context) => {
         const { manifestId } = request.params;
@@ -124,5 +148,5 @@ export const getOsAppState = defineTool({
         response.appendResponseLine(`Badge count: ${state.badgeCount}`);
         response.appendResponseLine(`File handlers: ${JSON.stringify(state.fileHandlers)}`);
     },
-});
+}));
 //# sourceMappingURL=pwa.js.map

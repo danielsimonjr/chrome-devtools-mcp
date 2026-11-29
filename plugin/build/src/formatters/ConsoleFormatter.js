@@ -5,7 +5,26 @@
  */
 import { createStackTraceForConsoleMessage, SymbolizedError, } from '../devtools/DevtoolsUtils.js';
 import { UncaughtError } from '../collectors/PageCollector.js';
-import * as DevTools from '../third_party/index.js';
+import * as DevTools from '../third_party/browser.js';
+import { formatRemoteObject } from './RemoteObjectFormatter.js';
+function isSession(value) {
+    return (typeof value === 'object' &&
+        value !== null &&
+        'send' in value &&
+        typeof value.send === 'function');
+}
+// JSON.stringify prints Map, Set, functions and DOM nodes as `{}`, and throws
+// on symbols and cyclic objects. Those are formatted from their preview.
+function isJsonLike(remoteObject) {
+    if (remoteObject.type === 'object') {
+        return (remoteObject.subtype === undefined ||
+            remoteObject.subtype === 'array' ||
+            remoteObject.subtype === 'null');
+    }
+    return (remoteObject.type !== 'function' &&
+        remoteObject.type !== 'symbol' &&
+        remoteObject.type !== 'bigint');
+}
 export class ConsoleFormatter {
     #id;
     #type;
@@ -44,9 +63,10 @@ export class ConsoleFormatter {
             });
         if (msg instanceof UncaughtError) {
             const error = await SymbolizedError.fromDetails({
-                devTools: options?.devTools,
+                devTools: msg.fromOtherTarget ? undefined : options?.devTools,
                 details: msg.details,
                 targetId: msg.targetId,
+                session: msg.session,
                 includeStackAndCause: options?.fetchDetailedData || options?.fetchStackTrace,
                 resolvedStackTraceForTesting: options?.resolvedStackTraceForTesting,
                 resolvedCauseForTesting: options?.resolvedCauseForTesting,
@@ -76,9 +96,26 @@ export class ConsoleFormatter {
                             error: remoteObject,
                             // @ts-expect-error Internal ConsoleMessage API
                             targetId: msg._targetId(),
+                            // The objectId is only valid on the session of its handle.
+                            session: 'client' in arg && isSession(arg.client)
+                                ? arg.client
+                                : undefined,
                         });
                     }
-                    return await arg.jsonValue();
+                    if (!isJsonLike(remoteObject)) {
+                        return formatRemoteObject(remoteObject);
+                    }
+                    try {
+                        return await arg.jsonValue();
+                    }
+                    catch (error) {
+                        // JSON can't represent the value (for example, a cyclic object)
+                        // or the page is gone; the preview still describes it.
+                        if (remoteObject.preview) {
+                            return formatRemoteObject(remoteObject);
+                        }
+                        throw error;
+                    }
                 }
                 catch {
                     return `<error: Argument ${i} is no longer available>`;
@@ -295,7 +332,7 @@ function formatAsyncFragment(fragment, formatter) {
     }
     const separatorLineLength = 40;
     const prefix = `--- ${fragment.description || 'async'} `;
-    const separator = prefix + '-'.repeat(separatorLineLength - prefix.length);
+    const separator = prefix + '-'.repeat(Math.max(0, separatorLineLength - prefix.length));
     return [separator, ...formattedFrames];
 }
 function formatFrame(frame) {
@@ -305,7 +342,12 @@ function formatFrame(frame) {
         result += ` (${location.linkText(/* skipTrim */ false, /* showColumnNumber */ true)})`;
     }
     else if (frame.url) {
-        result += ` (${frame.url}:${frame.line}:${frame.column})`;
+        // Like linkText(), print the 0-based raw position 1-based, and a wasm
+        // position as its hex byte offset.
+        const position = frame.url.startsWith('wasm://')
+            ? `0x${frame.column.toString(16)}`
+            : `${frame.line + 1}:${frame.column + 1}`;
+        result += ` (${frame.url}:${position})`;
     }
     return result;
 }

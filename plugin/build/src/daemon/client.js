@@ -6,54 +6,51 @@
 import { spawn } from 'node:child_process';
 import fs from 'node:fs';
 import net from 'node:net';
-import { PipeTransport } from '../third_party/index.js';
+import path from 'node:path';
+import { PipeTransport } from '../third_party/cli.js';
+import { getErrorMessage } from '../utils/errorHandling.js';
 import { getTempFilePath } from '../utils/files.js';
-import { logger, puppeteerLogger } from '../utils/logger.js';
-import { DAEMON_SCRIPT_PATH, getSocketPath, getPidFilePath, isDaemonRunning, } from './utils.js';
+import { logger, puppeteerLogger, redactDaemonArgsForLogging, } from '../utils/logger.js';
+import { DAEMON_SCRIPT_PATH, getDaemonPid, getSocketPath, getPidFilePath, isDaemonRunning, } from './utils.js';
 const FILE_TIMEOUT = 10_000;
 const READY_CHECK_INTERVAL = 100;
 const READY_CHECK_COMMAND_TIMEOUT = 1_000;
-/**
- * Waits for a file to be created and populated (removed = false) or removed (removed = true).
- */
-function waitForFile(filePath, removed = false) {
-    return new Promise((resolve, reject) => {
-        const check = () => {
-            const exists = fs.existsSync(filePath);
-            if (removed) {
-                return !exists;
-            }
-            if (!exists) {
-                return false;
-            }
-            try {
-                return fs.statSync(filePath).size > 0;
-            }
-            catch {
-                return false;
-            }
-        };
-        if (check()) {
-            resolve();
-            return;
-        }
-        const timer = setTimeout(() => {
-            fs.unwatchFile(filePath);
-            reject(new Error(`Timeout: file ${filePath} ${removed ? 'not removed' : 'not found'} within ${FILE_TIMEOUT}ms`));
-        }, FILE_TIMEOUT);
-        fs.watchFile(filePath, { interval: 500 }, () => {
-            if (check()) {
-                clearTimeout(timer);
-                fs.unwatchFile(filePath);
-                resolve();
-            }
-        });
-    });
-}
 function delay(ms) {
     return new Promise(resolve => {
         setTimeout(resolve, ms);
     });
+}
+async function waitFor(check, timeoutMessage) {
+    const deadline = Date.now() + FILE_TIMEOUT;
+    while (Date.now() < deadline) {
+        if (check()) {
+            return;
+        }
+        const timeLeft = deadline - Date.now();
+        if (timeLeft > 0) {
+            await delay(Math.min(READY_CHECK_INTERVAL, timeLeft));
+        }
+    }
+    if (check()) {
+        return;
+    }
+    throw new Error(timeoutMessage);
+}
+/**
+ * Waits for a file to be created and populated.
+ */
+async function waitForFile(filePath) {
+    await waitFor(() => {
+        if (!fs.existsSync(filePath)) {
+            return false;
+        }
+        try {
+            return fs.statSync(filePath).size > 0;
+        }
+        catch {
+            return false;
+        }
+    }, `Timeout: file ${filePath} not found within ${FILE_TIMEOUT}ms`);
 }
 async function waitForDaemonReady(sessionId) {
     const deadline = Date.now() + FILE_TIMEOUT;
@@ -84,9 +81,16 @@ export async function startDaemon(mcpArgs = [], sessionId) {
     }
     const pidFilePath = getPidFilePath(sessionId);
     if (fs.existsSync(pidFilePath)) {
+        if (process.platform !== 'win32') {
+            const pidDir = path.dirname(pidFilePath);
+            if (fs.lstatSync(pidDir).isSymbolicLink() ||
+                fs.lstatSync(pidFilePath).isSymbolicLink()) {
+                throw new Error(`Refusing to remove daemon PID file through a symbolic link: ${pidFilePath}`);
+            }
+        }
         fs.unlinkSync(pidFilePath);
     }
-    logger?.('Starting daemon...', ...mcpArgs);
+    logger?.('Starting daemon...', ...redactDaemonArgsForLogging(mcpArgs));
     const child = spawn(process.execPath, [DAEMON_SCRIPT_PATH, ...mcpArgs], {
         detached: true,
         stdio: 'ignore',
@@ -99,10 +103,25 @@ export async function startDaemon(mcpArgs = [], sessionId) {
     await waitForDaemonReady(sessionId);
 }
 const SEND_COMMAND_TIMEOUT = 60_000; // ms
+const MAX_TIMER_DELAY_MS = 2 ** 31 - 1;
+// Allow browser connection (up to TOOL_CALL_TIMEOUT_MS) and response construction.
+const RESPONSE_GRACE_MS = 60_000;
+function getCommandResponseTimeout(command) {
+    if (command.method !== 'invoke_tool') {
+        return SEND_COMMAND_TIMEOUT;
+    }
+    const toolTimeout = command.args?.timeout;
+    if (typeof toolTimeout !== 'number' ||
+        !Number.isFinite(toolTimeout) ||
+        toolTimeout <= 0) {
+        return SEND_COMMAND_TIMEOUT;
+    }
+    return Math.min(toolTimeout + RESPONSE_GRACE_MS, MAX_TIMER_DELAY_MS);
+}
 /**
  * `sendCommand` opens a socket connection sends a single command and disconnects.
  */
-export async function sendCommand(command, sessionId, timeout = SEND_COMMAND_TIMEOUT) {
+export async function sendCommand(command, sessionId, timeout = getCommandResponseTimeout(command)) {
     // Before connecting and sending, verify the daemon is still alive.
     if (!isDaemonRunning(sessionId)) {
         throw new Error('Daemon is not running.');
@@ -111,7 +130,7 @@ export async function sendCommand(command, sessionId, timeout = SEND_COMMAND_TIM
     const socket = net.createConnection({
         path: socketPath,
     });
-    return new Promise((resolve, reject) => {
+    return await new Promise((resolve, reject) => {
         const timer = setTimeout(() => {
             socket.destroy();
             reject(new Error('Timeout waiting for daemon response'));
@@ -120,6 +139,7 @@ export async function sendCommand(command, sessionId, timeout = SEND_COMMAND_TIM
         transport.onmessage = async (message) => {
             clearTimeout(timer);
             logger?.('onmessage', message);
+            socket.end();
             resolve(JSON.parse(message));
         };
         socket.on('error', error => {
@@ -141,9 +161,49 @@ export async function stopDaemon(sessionId) {
         logger?.('Daemon is not running');
         return;
     }
+    const pid = getDaemonPid(sessionId);
     const pidFilePath = getPidFilePath(sessionId);
-    await sendCommand({ method: 'stop' }, sessionId);
-    await waitForFile(pidFilePath, /*removed=*/ true);
+    try {
+        await sendCommand({ method: 'stop' }, sessionId);
+    }
+    catch (error) {
+        logger?.('Failed to stop daemon via socket, sending SIGTERM:', error);
+        if (pid) {
+            try {
+                process.kill(pid, 'SIGTERM');
+            }
+            catch {
+                // Ignore if process already exited.
+            }
+        }
+    }
+    try {
+        await waitFor(() => !isDaemonRunning(sessionId), `Timeout: daemon (pid ${pid}) did not exit within ${FILE_TIMEOUT}ms`);
+        fs.rmSync(pidFilePath, { force: true });
+    }
+    catch (error) {
+        if (pid) {
+            try {
+                process.kill(pid, 'SIGKILL');
+            }
+            catch (killError) {
+                if (!(killError instanceof Error &&
+                    'code' in killError &&
+                    killError.code === 'ESRCH')) {
+                    throw new Error(`Failed to stop daemon (pid ${pid}): ${getErrorMessage(killError)}`, { cause: killError });
+                }
+            }
+        }
+        try {
+            fs.unlinkSync(pidFilePath);
+        }
+        catch {
+            // Ignore if file already removed.
+        }
+        if (isDaemonRunning(sessionId)) {
+            throw error;
+        }
+    }
 }
 export async function verifyDaemonVersion(sessionId, cliVersion) {
     if (!isDaemonRunning(sessionId)) {

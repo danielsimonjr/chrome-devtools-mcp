@@ -3,253 +3,167 @@
  * Copyright 2025 Google LLC
  * SPDX-License-Identifier: Apache-2.0
  */
-import { yargs, hideBin } from '../third_party/index.js';
+import { DEFAULT_MAX_NAVIGATION_SAVED } from '../collectors/constants.js';
+import os from 'node:os';
+import path from 'node:path';
+import { getCategoryOptions, getCategoryOptionsForViaCli, } from './category-options.js';
+import { getBrowserOptions } from './browser-options.js';
+import { puppeteerOptions, } from './puppeteer-options.js';
+import { toolOptions } from './tool-options.js';
+export const DEFAULT_FILESYSTEM_ROOT = [os.tmpdir()];
+// Each retained navigation can hold up to 1,000 network requests and 10,000
+// console messages, so the history is capped to avoid running out of memory.
+export const MAX_NAVIGATION_SAVED_LIMIT = 25;
 export const mcpOptions = {
-    autoConnect: {
-        type: 'boolean',
-        description: 'If specified, automatically connects to a browser (Chrome 144+) running locally from the user data directory identified by the channel param (default channel is stable). Requires the remote debugging server to be started in the Chrome instance via chrome://inspect/#remote-debugging.',
-        conflicts: ['isolated', 'executablePath'],
-        default: false,
-        coerce: (value) => {
-            if (!value) {
-                return;
-            }
-            return value;
-        },
-    },
-    browserUrl: {
-        type: 'string',
-        description: 'Connect to a running, debuggable Chrome instance (e.g. `http://127.0.0.1:9222`). For more details see: https://github.com/ChromeDevTools/chrome-devtools-mcp#connecting-to-a-running-chrome-instance.',
-        alias: 'u',
-        conflicts: ['wsEndpoint'],
-        coerce: (url) => {
-            if (!url) {
-                return;
-            }
-            try {
-                new URL(url);
-            }
-            catch {
-                throw new Error(`Provided browserUrl ${url} is not valid URL.`);
-            }
-            return url;
-        },
-    },
-    wsEndpoint: {
-        type: 'string',
-        description: 'WebSocket endpoint to connect to a running Chrome instance (e.g., ws://127.0.0.1:9222/devtools/browser/<id>). Alternative to --browserUrl.',
-        alias: 'w',
-        conflicts: ['browserUrl'],
-        coerce: (url) => {
-            if (!url) {
-                return;
-            }
-            try {
-                const parsed = new URL(url);
-                if (parsed.protocol !== 'ws:' && parsed.protocol !== 'wss:') {
-                    throw new Error(`Provided wsEndpoint ${url} must use ws:// or wss:// protocol.`);
-                }
-                return url;
-            }
-            catch (error) {
-                if (error.message.includes('ws://')) {
-                    throw error;
-                }
-                throw new Error(`Provided wsEndpoint ${url} is not valid URL.`);
-            }
-        },
-    },
-    wsHeaders: {
-        type: 'string',
-        description: 'Custom headers for WebSocket connection in JSON format (e.g., \'{"Authorization":"Bearer token"}\'). Only works with --wsEndpoint.',
-        implies: 'wsEndpoint',
-        coerce: (val) => {
-            if (!val) {
-                return;
-            }
-            try {
-                const parsed = JSON.parse(val);
-                if (typeof parsed !== 'object' || Array.isArray(parsed)) {
-                    throw new Error('Headers must be a JSON object');
-                }
-                return parsed;
-            }
-            catch (error) {
-                throw new Error(`Invalid JSON for wsHeaders: ${error.message}`);
-            }
-        },
-    },
-    headless: {
-        type: 'boolean',
-        description: 'Whether to run in headless (no UI) mode.',
-        default: false,
-    },
-    executablePath: {
-        type: 'string',
-        description: 'Path to custom Chrome executable.',
-        conflicts: ['browserUrl', 'wsEndpoint'],
-        alias: 'e',
-    },
-    isolated: {
-        type: 'boolean',
-        description: 'If specified, creates a temporary user-data-dir that is automatically cleaned up after the browser is closed. Defaults to false.',
-    },
-    userDataDir: {
-        type: 'string',
-        description: 'Path to the user data directory for Chrome. Default is $HOME/.cache/chrome-devtools-mcp/chrome-profile$CHANNEL_SUFFIX_IF_NON_STABLE',
-        conflicts: ['browserUrl', 'wsEndpoint', 'isolated'],
-    },
-    channel: {
-        type: 'string',
-        description: 'Specify a different Chrome channel that should be used. The default is the stable channel version.',
-        choices: ['canary', 'dev', 'beta', 'stable'],
-        conflicts: ['browserUrl', 'wsEndpoint', 'executablePath'],
-    },
+    ...getCategoryOptions(),
+    ...getBrowserOptions(),
+    ...puppeteerOptions,
+    ...toolOptions,
     logFile: {
         type: 'string',
-        describe: 'Path to a file to write debug logs to. Set the env variable `DEBUG` to `*` to enable verbose logs. Useful for submitting bug reports.',
-    },
-    viewport: {
-        type: 'string',
-        describe: 'Initial viewport size for the Chrome instances started by the server. For example, `1280x720`. In headless mode, max size is 3840x2160px.',
-        coerce: (arg) => {
-            if (arg === undefined) {
-                return;
-            }
-            const [width, height] = arg.split('x').map(Number);
-            if (!width || !height || Number.isNaN(width) || Number.isNaN(height)) {
-                throw new Error('Invalid viewport. Expected format is `1280x720`.');
-            }
-            return {
-                width,
-                height,
-            };
-        },
-    },
-    proxyServer: {
-        type: 'string',
-        description: `Proxy server configuration for Chrome passed as --proxy-server when launching the browser. See https://www.chromium.org/developers/design-documents/network-settings/ for details.`,
-    },
-    acceptInsecureCerts: {
-        type: 'boolean',
-        description: `If enabled, ignores errors relative to self-signed and expired certificates. Use with caution.`,
+        describe: 'Path to a file to write debug logs to. Set the env variable `NODE_DEBUG` to `*` to enable verbose logs. Useful for submitting bug reports.',
     },
     pageIdRouting: {
         type: 'boolean',
         describe: 'Require pageId on page-scoped tools and route requests by page ID (useful for concurrent agent sessions). Use --no-page-id-routing to disable.',
         default: true,
+        reloadable: true,
+    },
+    devtoolsComments: {
+        type: 'boolean',
+        describe: 'Whether to enable DevTools comments tools. Internal WIP feature.',
+        hidden: true,
+        default: false,
+        reloadable: true,
     },
     experimentalDevtools: {
         type: 'boolean',
-        describe: 'Whether to enable automation over DevTools targets',
+        default: false,
+        describe: 'Whether to enable automation over DevTools targets. This exposes the DevTools UI to input tools, including the Console, which can evaluate JavaScript in the inspected page. --no-javascript-evaluation does not restrict this path.',
     },
     experimentalVision: {
         type: 'boolean',
+        default: false,
         describe: 'Whether to enable coordinate-based tools such as click_at(x,y). Usually requires a computer-use model able to produce accurate coordinates by looking at screenshots.',
+        reloadable: true,
     },
     memoryDebugging: {
         type: 'boolean',
         default: false,
         describe: 'Whether to enable memory debugging tools.',
         alias: 'experimentalMemory',
+        reloadable: true,
     },
     experimentalStructuredContent: {
         type: 'boolean',
         default: false,
         describe: 'Whether to output structured formatted content.',
+        reloadable: true,
     },
     experimentalToonFormat: {
         type: 'boolean',
+        default: false,
         describe: 'Deprecated: use --experimentalDataFormat=toon instead. Whether to format structured data using TOON (requires @toon-format/toon).',
         hidden: true,
+        reloadable: true,
     },
     experimentalDataFormat: {
         type: 'string',
+        defaultDescription: 'default',
         describe: 'Override format for structured data in text responses. Default uses built-in formatters. "toon" (requires @toon-format/toon) or "gcf" (requires @blackwell-systems/gcf) replace structured content with the specified encoding.',
         choices: ['default', 'toon', 'gcf'],
         hidden: true,
+        reloadable: true,
     },
     experimentalIncludeAllPages: {
         type: 'boolean',
+        default: false,
         describe: 'Whether to include all kinds of pages such as webviews or background pages as pages.',
+        reloadable: true,
     },
     experimentalInteropTools: {
         type: 'boolean',
+        default: false,
         describe: 'Whether to enable interoperability tools',
         hidden: true,
+        reloadable: true,
     },
     experimentalScreencast: {
         type: 'boolean',
-        describe: 'Exposes experimental screencast tools (requires ffmpeg). Install ffmpeg https://www.ffmpeg.org/download.html and ensure it is available in the MCP server PATH.',
+        default: false,
+        describe: 'Use the legacy ffmpeg-based screencast implementation instead of the built-in Chrome recorder. Install ffmpeg https://www.ffmpeg.org/download.html and ensure it is available in the MCP server PATH. This option is deprecated and will be removed in favour of dependency-free screencast commands that are available by default.',
+        reloadable: true,
     },
     experimentalFfmpegPath: {
         type: 'string',
-        describe: 'Path to ffmpeg executable for screencast recording.',
-        implies: 'experimentalScreencast',
+        describe: 'Path to ffmpeg executable for legacy screencast recording (requires --experimentalScreencast).',
+        reloadable: true,
     },
-    categoryExperimentalWebmcp: {
-        type: 'boolean',
-        describe: 'Set to true to enable debugging WebMCP tools. Requires Chrome 150+ with the following flag: `--enable-features=WebMCP`',
-    },
-    chromeArg: {
-        type: 'array',
-        describe: 'Additional arguments for Chrome. Only applies when Chrome is launched by chrome-devtools-mcp.',
-    },
-    blockedUrlPattern: {
-        type: 'array',
-        describe: "Restricts browser's network access by blocking specified URL patterns (uses https://urlpattern.spec.whatwg.org/). Silently detaches from targets with blocked URLs upon connection, and blocks runtime requests (including navigations and subresources). Accepts an array of patterns.",
-        conflicts: ['allowedUrlPattern'],
-    },
-    allowedUrlPattern: {
-        type: 'array',
-        describe: "Restricts browser's network access by allowing only specified URL patterns (uses https://urlpattern.spec.whatwg.org/). Requires Chrome 149+. Silently detaches from targets with unallowed URLs upon connection, and blocks runtime requests (including navigations and subresources). Accepts an array of patterns.",
-        conflicts: ['blockedUrlPattern'],
-    },
-    ignoreDefaultChromeArg: {
-        type: 'array',
-        describe: 'Explicitly disable default arguments for Chrome. Only applies when Chrome is launched by chrome-devtools-mcp.',
-    },
-    categoryEmulation: {
-        type: 'boolean',
-        default: true,
-        describe: 'Set to false to exclude tools related to emulation.',
-    },
-    categoryPerformance: {
-        type: 'boolean',
-        default: true,
-        describe: 'Set to false to exclude tools related to performance.',
-    },
-    categoryNetwork: {
-        type: 'boolean',
-        default: true,
-        describe: 'Set to false to exclude tools related to network.',
-    },
-    categoryExtensions: {
-        type: 'boolean',
-        hidden: false,
-        default: false,
-        describe: 'Set to true to include tools related to extensions. Note: This feature is currently only supported with a pipe connection. autoConnect, browserUrl, and wsEndpoint are not supported with this feature until 149 will be released.',
-    },
-    categoryExperimentalThirdParty: {
-        type: 'boolean',
-        default: false,
-        describe: 'Set to true to enable third-party developer tools exposed by the inspected page itself',
-    },
-    categoryPwa: {
-        type: 'boolean',
-        hidden: false,
-        conflicts: ['autoConnect', 'browserUrl', 'wsEndpoint'],
-        describe: 'Set to true to include tools for automating Progressive Web Apps (install, launch, uninstall, and OS state). This feature is only supported with a pipe connection; autoConnect, browserUrl, and wsEndpoint are not supported.',
+    screencastFps: {
+        type: 'number',
+        alias: 'experimentalScreencastFps',
+        describe: 'Frames per second to use for screencast recording. Lower values reduce file size and encoding load.',
+        reloadable: true,
+        coerce: (value) => {
+            if (value === undefined) {
+                return;
+            }
+            if (!Number.isInteger(value) || value <= 0) {
+                throw new Error(`Invalid screencastFps ${value}. Expected a positive integer.`);
+            }
+            return value;
+        },
     },
     performanceCrux: {
         type: 'boolean',
         default: true,
         describe: 'Set to false to disable sending URLs from performance traces to CrUX API to get field performance data.',
+        reloadable: true,
     },
     usageStatistics: {
         type: 'boolean',
         default: true,
         describe: 'Set to false to opt-out of usage statistics collection. Google collects usage data to improve the tool, handled under the Google Privacy Policy (https://policies.google.com/privacy). This is independent from Chrome browser metrics. Disabled if `CHROME_DEVTOOLS_MCP_NO_USAGE_STATISTICS` or `CI` env variables are set.',
+    },
+    javascriptEvaluation: {
+        type: 'boolean',
+        default: true,
+        describe: 'Set to false to disable the server entry points for evaluating caller-provided JavaScript: evaluation tools (evaluate_script, set_logpoints, and slim evaluate) are disabled, the initScript parameter in navigate_page is turned off, and navigating to javascript:, data:, or vbscript: URLs is disallowed. This is not a JavaScript sandbox: page scripts and JavaScript triggered through other permitted browser interactions (e.g. clicks or typing) still run. If --experimentalDevtools is also enabled, the DevTools UI, including the Console that evaluates code in the inspected page, can be automated and is not restricted by this option. The client remains responsible for validating tool calls and parameters.',
+        reloadable: true,
+    },
+    fileNavigations: {
+        type: 'boolean',
+        default: true,
+        describe: 'Set to false to disallow navigating to file: URLs. When disabled, new_page, navigate_page, the slim navigate tool, install_pwa and launch_pwa reject file: URLs, including view-source: URLs that target them. This restricts navigations the server performs. It is not a filesystem sandbox: it does not affect pages the browser already had open when the server connected, and the browser can reach the filesystem by other means. Use OS sandboxing for full filesystem confinement.',
+        reloadable: true,
+    },
+    backgroundNewPages: {
+        type: 'boolean',
+        default: false,
+        describe: 'Set to true to open every page created by new_page in the background, without bringing it to the front, whatever the tool call passes for background. Useful when several agents or the user share one visible browser and new tabs should not take focus.',
+        reloadable: true,
+    },
+    sourceMaps: {
+        type: 'boolean',
+        default: true,
+        describe: 'Whether to enable source maps in DevTools. Use --no-source-maps to disable.',
+        reloadable: true,
+    },
+    maxNavigationSaved: {
+        type: 'number',
+        default: DEFAULT_MAX_NAVIGATION_SAVED,
+        describe: `Number of navigations (including the current one) for which network requests and console messages are retained per page. Must be between 1 and ${MAX_NAVIGATION_SAVED_LIMIT}. For earlier navigations, request URLs, status codes, and request and response headers are retained, which is sufficient to trace redirect hops, but response bodies are generally no longer available.`,
+        coerce: (value) => {
+            if (value === undefined) {
+                return;
+            }
+            if (!Number.isInteger(value) ||
+                value <= 0 ||
+                value > MAX_NAVIGATION_SAVED_LIMIT) {
+                throw new Error(`Invalid maxNavigationSaved ${value}. Expected an integer between 1 and ${MAX_NAVIGATION_SAVED_LIMIT}.`);
+            }
+            return value;
+        },
     },
     clearcutEndpoint: {
         type: 'string',
@@ -263,59 +177,19 @@ export const mcpOptions = {
     },
     clearcutIncludePidHeader: {
         type: 'boolean',
+        default: false,
         hidden: true,
         describe: 'Include watchdog PID in Clearcut request headers (for testing).',
     },
-    screenshotFormat: {
-        type: 'string',
-        description: 'Override the default output format used by take_screenshot when the caller does not specify one. JPEG and WebP are ~3-5x smaller than PNG, which helps reduce context size in AI conversations. Unset preserves the existing default ("png").',
-        choices: ['jpeg', 'png', 'webp'],
-    },
-    screenshotQuality: {
-        type: 'number',
-        description: 'Override the default compression quality (0-100) used by take_screenshot for JPEG and WebP when the caller does not specify one. Lower values mean smaller files. Ignored for PNG. Unset preserves the Puppeteer default.',
-        coerce: (value) => {
-            if (value === undefined) {
-                return;
-            }
-            if (!Number.isInteger(value) || value < 0 || value > 100) {
-                throw new Error(`Invalid screenshotQuality ${value}. Expected an integer between 0 and 100.`);
-            }
-            return value;
-        },
-    },
-    screenshotMaxWidth: {
-        type: 'number',
-        description: 'Maximum width in pixels for screenshots. If the captured image is wider, it is downscaled (preserving aspect ratio) before being returned. Reduces context size in AI conversations. Unset means no resize.',
-        coerce: (value) => {
-            if (value === undefined) {
-                return;
-            }
-            if (!Number.isInteger(value) || value <= 0) {
-                throw new Error(`Invalid screenshotMaxWidth ${value}. Expected a positive integer.`);
-            }
-            return value;
-        },
-    },
-    screenshotMaxHeight: {
-        type: 'number',
-        description: 'Maximum height in pixels for screenshots. If the captured image is taller, it is downscaled (preserving aspect ratio) before being returned. Can be combined with --screenshot-max-width; the smaller scale factor wins. Unset means no resize.',
-        coerce: (value) => {
-            if (value === undefined) {
-                return;
-            }
-            if (!Number.isInteger(value) || value <= 0) {
-                throw new Error(`Invalid screenshotMaxHeight ${value}. Expected a positive integer.`);
-            }
-            return value;
-        },
-    },
     slim: {
         type: 'boolean',
+        default: false,
         describe: 'Exposes a "slim" set of 3 tools covering navigation, script execution and screenshots only. Useful for basic browser tasks.',
+        reloadable: true,
     },
     viaCli: {
         type: 'boolean',
+        default: false,
         describe: 'Set by Chrome DevTools CLI if the MCP server is started via the CLI client (this arg exists for usage stats)',
         hidden: true,
     },
@@ -323,156 +197,172 @@ export const mcpOptions = {
         type: 'boolean',
         describe: 'If true, redacts some of the network headers considered sensitive before returning to the client.',
         default: false,
+        reloadable: true,
     },
     allowUnrestrictedPaths: {
         type: 'boolean',
         default: false,
+        deprecated: 'Use --workspace=/ instead.',
         describe: 'If set, disables the default path restriction that applies when the MCP client does not negotiate ' +
-            'the roots capability. By default, file-writing tools are restricted to the OS temp directory when ' +
+            'the roots capability. By default, tools that read or write local files are restricted to the OS temp directory when ' +
             'no roots are configured. Use this only when connecting a trusted local client that does not implement ' +
             'MCP roots and requires access to paths outside the temp directory.',
+        reloadable: true,
+    },
+    filesystemRoot: {
+        type: 'array',
+        string: true,
+        alias: 'workspace',
+        default: DEFAULT_FILESYSTEM_ROOT,
+        defaultDescription: 'OS temp directory',
+        describe: 'A directory that filesystem tools are allowed to access. May be specified more than once.',
+        reloadable: true,
+    },
+    config: {
+        type: 'string',
+        describe: 'Path to JSON configuration file.',
+        coerce: (configPath) => {
+            if (!configPath) {
+                return;
+            }
+            return path.resolve(configPath);
+        },
+    },
+    watchConfig: {
+        type: 'boolean',
+        default: false,
+        describe: 'Watch the config file for changes and apply them without restarting. Tools (except --categoryExtensions) are enabled, disabled and updated on the fly; options used to launch or connect to the browser still require a restart.',
     },
 };
-export function getMcpOptionsForViaCli() {
-    if (!('default' in mcpOptions.headless)) {
-        throw new Error('headless cli option unexpectedly does not have a default');
-    }
-    if (!('default' in mcpOptions.experimentalStructuredContent)) {
-        throw new Error('experimentalStructuredContent cli option unexpectedly does not have a default');
-    }
-    if ('default' in mcpOptions.isolated) {
-        throw new Error('isolated cli option unexpectedly has a default');
-    }
-    return {
-        ...mcpOptions,
-        headless: {
-            ...mcpOptions.headless,
-            default: true,
-        },
-        memoryDebugging: {
-            ...mcpOptions.memoryDebugging,
-            default: true,
-        },
-        categoryExtensions: {
-            ...mcpOptions.categoryExtensions,
-            default: true,
-        },
-        experimentalStructuredContent: {
-            ...mcpOptions.experimentalStructuredContent,
-            default: true,
-        },
-        isolated: {
-            ...mcpOptions.isolated,
-            description: 'If specified, creates a temporary user-data-dir that is automatically cleaned up after the browser is closed. Defaults to true unless userDataDir is provided.',
-        },
-    };
+export const mcpOptionsForViaCli = {
+    ...mcpOptions,
+    ...getCategoryOptionsForViaCli(),
+    headless: {
+        ...mcpOptions.headless,
+        default: true,
+    },
+    memoryDebugging: {
+        ...mcpOptions.memoryDebugging,
+        default: true,
+    },
+    experimentalStructuredContent: {
+        ...mcpOptions.experimentalStructuredContent,
+        default: true,
+    },
+    isolated: {
+        ...mcpOptions.isolated,
+        description: 'If specified, creates a temporary user-data-dir that is automatically cleaned up after the browser is closed. Defaults to true unless userDataDir is provided.',
+        defaultDescription: 'true unless userDataDir, autoConnect, browserUrl or wsEndpoint is set',
+    },
+};
+export function getCliOptions() {
+    const options = withoutDefaults(mcpOptionsForViaCli);
+    // Missing CLI serialization.
+    delete options.viewport;
+    // The CLI is generated for the full mode with pageId routing, not slim mode.
+    delete options.slim;
+    delete options.pageIdRouting;
+    // Change the defaults for the CLI.
+    delete options.experimentalStructuredContent;
+    delete options.experimentalInteropTools;
+    return options;
 }
-/**
- * Exported only for testing to not trigger process exit.
- */
-export function parser(version, argv = process.argv, env = process.env) {
-    const isViaCli = argv.includes('--viaCli') || argv.includes('--via-cli');
-    const options = isViaCli ? getMcpOptionsForViaCli() : mcpOptions;
-    const yargsInstance = yargs(hideBin(argv))
-        .scriptName('npx chrome-devtools-mcp@latest')
-        .parserConfiguration({
-        'strip-aliased': true,
-        'strip-dashed': true,
-    })
-        .options(options)
-        .showHelpOnFail(false, 'Specify --help for available options')
-        .middleware(args => {
-        // We can't set default in the options else
-        // Yargs will complain
-        if (!args.channel &&
-            !args.browserUrl &&
-            !args.wsEndpoint &&
-            !args.executablePath) {
-            args.channel = 'stable';
+export const CLI_EXAMPLES = [
+    [
+        '$0 --browserUrl http://127.0.0.1:9222',
+        'Connect to an existing browser instance via HTTP',
+    ],
+    [
+        '$0 --wsEndpoint ws://127.0.0.1:9222/devtools/browser/abc123',
+        'Connect to an existing browser instance via WebSocket',
+    ],
+    [
+        `$0 --wsEndpoint ws://127.0.0.1:9222/devtools/browser/abc123 --wsHeaders '{"Authorization":"Bearer token"}'`,
+        'Connect via WebSocket with custom headers',
+    ],
+    ['$0 --channel beta', 'Use Chrome Beta installed on this system'],
+    ['$0 --channel canary', 'Use Chrome Canary installed on this system'],
+    ['$0 --channel dev', 'Use Chrome Dev installed on this system'],
+    ['$0 --channel stable', 'Use stable Chrome installed on this system'],
+    ['$0 --logFile /tmp/log.txt', 'Save logs to a file'],
+    ['$0 --help', 'Print CLI options'],
+    [
+        '$0 --viewport 1280x720',
+        'Launch Chrome with the initial viewport size of 1280x720px',
+    ],
+    [
+        `$0 --chrome-arg='--no-sandbox' --chrome-arg='--disable-setuid-sandbox'`,
+        'Launch Chrome without sandboxes. Use with caution.',
+    ],
+    [
+        `$0 --ignore-default-chrome-arg='--disable-extensions'`,
+        'Disable the default arguments provided by Puppeteer. Use with caution.',
+    ],
+    ['$0 --no-category-emulation', 'Disable tools in the emulation category'],
+    ['$0 --no-category-performance', 'Disable tools in the performance category'],
+    ['$0 --no-category-network', 'Disable tools in the network category'],
+    ['$0 --user-data-dir=/tmp/user-data-dir', 'Use a custom user data directory'],
+    [
+        '$0 --auto-connect',
+        'Connect to a stable Chrome instance (Chrome 144+) running instead of launching a new instance',
+    ],
+    [
+        '$0 --auto-connect --channel=canary',
+        'Connect to a canary Chrome instance (Chrome 144+) running instead of launching a new instance',
+    ],
+    [
+        '$0 --no-usage-statistics',
+        'Do not send usage statistics https://github.com/ChromeDevTools/chrome-devtools-mcp#usage-statistics.',
+    ],
+    [
+        '$0 --no-performance-crux',
+        'Disable CrUX (field data) integration in performance tools.',
+    ],
+    ['$0 --no-source-maps', 'Disable source maps in DevTools.'],
+    [
+        '$0 --no-javascript-evaluation',
+        'Disable server JavaScript evaluation entry points (evaluation tools, initScript in navigate_page, and navigating to javascript:, data:, or vbscript: URLs). Page scripts still run.',
+    ],
+    [
+        '$0 --slim',
+        'Only 3 tools: navigation, JavaScript execution and screenshot',
+    ],
+];
+export const CONFLICTING_ARGS = [
+    ['channel', 'executablePath', 'browserUrl', 'wsEndpoint'],
+    ['userDataDir', 'browserUrl', 'wsEndpoint'],
+    ['userDataDir', 'isolated'],
+    ['autoConnect', 'isolated'],
+    ['autoConnect', 'executablePath'],
+    ['blockedUrlPattern', 'allowedUrlPattern'],
+    ['allowUnrestrictedPaths', 'filesystemRoot'],
+    ['categoryPwa', 'autoConnect'],
+    ['categoryPwa', 'browserUrl', 'wsEndpoint'],
+];
+export const IMPLICATIONS = [
+    ['wsHeaders', 'wsEndpoint'],
+    ['experimentalFfmpegPath', 'experimentalScreencast'],
+];
+export function withoutDefaults(options) {
+    const result = {};
+    for (const [key, option] of Object.entries(options)) {
+        const copy = { ...option };
+        if (copy.default !== undefined) {
+            copy.defaultDescription ??= JSON.stringify(copy.default);
+            delete copy.default;
         }
-        if (env['CI'] || env['CHROME_DEVTOOLS_MCP_NO_USAGE_STATISTICS']) {
-            console.error("turning off usage statistics. process.env['CI'] || process.env['CHROME_DEVTOOLS_MCP_NO_USAGE_STATISTICS'] is set.");
-            args.usageStatistics = false;
-        }
-        const cliOptionsAllowedArgs = [
-            ...Object.keys(options),
-            // Yargs populated with positional args
-            '_',
-            '$0',
-        ];
-        const unknownArgs = Object.keys(args).filter(arg => !cliOptionsAllowedArgs.includes(arg));
-        if (unknownArgs.length > 0) {
-            console.error(`Unknown arguments: ${unknownArgs.map(arg => `--${arg}`)}`);
-        }
-    })
-        .example([
-        [
-            '$0 --browserUrl http://127.0.0.1:9222',
-            'Connect to an existing browser instance via HTTP',
-        ],
-        [
-            '$0 --wsEndpoint ws://127.0.0.1:9222/devtools/browser/abc123',
-            'Connect to an existing browser instance via WebSocket',
-        ],
-        [
-            `$0 --wsEndpoint ws://127.0.0.1:9222/devtools/browser/abc123 --wsHeaders '{"Authorization":"Bearer token"}'`,
-            'Connect via WebSocket with custom headers',
-        ],
-        ['$0 --channel beta', 'Use Chrome Beta installed on this system'],
-        ['$0 --channel canary', 'Use Chrome Canary installed on this system'],
-        ['$0 --channel dev', 'Use Chrome Dev installed on this system'],
-        ['$0 --channel stable', 'Use stable Chrome installed on this system'],
-        ['$0 --logFile /tmp/log.txt', 'Save logs to a file'],
-        ['$0 --help', 'Print CLI options'],
-        [
-            '$0 --viewport 1280x720',
-            'Launch Chrome with the initial viewport size of 1280x720px',
-        ],
-        [
-            `$0 --chrome-arg='--no-sandbox' --chrome-arg='--disable-setuid-sandbox'`,
-            'Launch Chrome without sandboxes. Use with caution.',
-        ],
-        [
-            `$0 --ignore-default-chrome-arg='--disable-extensions'`,
-            'Disable the default arguments provided by Puppeteer. Use with caution.',
-        ],
-        ['$0 --no-category-emulation', 'Disable tools in the emulation category'],
-        [
-            '$0 --no-category-performance',
-            'Disable tools in the performance category',
-        ],
-        ['$0 --no-category-network', 'Disable tools in the network category'],
-        [
-            '$0 --user-data-dir=/tmp/user-data-dir',
-            'Use a custom user data directory',
-        ],
-        [
-            '$0 --auto-connect',
-            'Connect to a stable Chrome instance (Chrome 144+) running instead of launching a new instance',
-        ],
-        [
-            '$0 --auto-connect --channel=canary',
-            'Connect to a canary Chrome instance (Chrome 144+) running instead of launching a new instance',
-        ],
-        [
-            '$0 --no-usage-statistics',
-            'Do not send usage statistics https://github.com/ChromeDevTools/chrome-devtools-mcp#usage-statistics.',
-        ],
-        [
-            '$0 --no-performance-crux',
-            'Disable CrUX (field data) integration in performance tools.',
-        ],
-        [
-            '$0 --slim',
-            'Only 3 tools: navigation, JavaScript execution and screenshot',
-        ],
-    ]);
-    return yargsInstance
-        .wrap(Math.min(120, yargsInstance.terminalWidth()))
-        .help()
-        .version(version);
+        result[key] = copy;
+    }
+    return result;
 }
-export function parseArguments(version, argv = process.argv, env = process.env) {
-    return parser(version, argv, env).parseSync();
+export function stripYargsPositionalArgs(parsed) {
+    const copy = { ...parsed };
+    delete copy._;
+    delete copy.$0;
+    return copy;
+}
+export function isReloadableOption(name) {
+    const option = mcpOptions[name];
+    return option.reloadable === true;
 }
 //# sourceMappingURL=mcp-options.js.map
