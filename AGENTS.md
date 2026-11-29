@@ -2,9 +2,9 @@ This repository contains an MCP server and CLI for Chrome DevTools.
 
 # Fork notes
 
-This fork tracks upstream and adds the plugin manifests under `.claude-plugin/`,
-`.cursor-plugin/` and `.github/plugin/`. The sync workflow merges upstream tags
-into a `sync/<version>` branch. Keep fork changes out of `CHANGELOG.md`, because
+This fork tracks upstream. It changes the Claude Code manifests under `.claude-plugin/`
+to launch a bundled runtime with `node`, and it commits that runtime in `plugin/`. The
+sync workflow merges upstream tags into a `sync/<version>` branch. Keep fork changes out of `CHANGELOG.md`, because
 release-please generates that file upstream and a fork entry conflicts on every
 sync. The fork changelog is `.fork/CHANGELOG.md`. This section sits at the top of
 the file, away from the end where upstream appends, so a sync merge does not
