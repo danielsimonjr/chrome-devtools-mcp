@@ -5,10 +5,12 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
-// Fork-only. Proves that the committed build output equals a fresh build.
+// Fork-only. Proves that the committed plugin output equals a fresh build.
 //
-// Run it AFTER `npm run bundle` and `npm run plugin:sync`: it compares the files
-// those commands left in place with the committed blobs (HEAD), byte for byte.
+// Run it AFTER `npm run build:release`, `node .fork/sync-plugin-dir.mjs` and
+// `node .fork/apply-patches.mjs`: it compares the files those commands left in place
+// with the committed blobs (HEAD), byte for byte. The roots are the bundle, the skills
+// and the generated manifests.
 // It fails on:
 //   - a tracked file whose bytes differ (prints the first differing offset),
 //   - a tracked file that is missing,
@@ -26,7 +28,13 @@
 import {execFileSync} from 'node:child_process';
 import {existsSync, readFileSync, rmSync} from 'node:fs';
 
-const ROOTS = ['build', 'plugin/build'];
+const ROOTS = [
+  'plugin/build',
+  'plugin/skills',
+  'plugin/.claude-plugin/plugin.json',
+  '.claude-plugin/plugin.json',
+  '.claude-plugin/marketplace.json',
+];
 const IGNORED_SUFFIX = '.map';
 // The TypeScript build cache. It holds host-dependent state, the package and the plugin copy
 // both exclude it, and no runtime code reads it. Its bytes are not compared.
@@ -146,8 +154,9 @@ if (failures.length > 0) {
   }
   restoreRoots(new Set(created.filter(p => !p.endsWith(IGNORED_SUFFIX))));
   console.error(
-    'The committed build is not a fresh build. To see the change, run `npm run bundle` and ' +
-      '`npm run plugin:sync`, then `git diff -- build plugin/build`.',
+    'The committed plugin is not a fresh build. To see the change, run `npm run build:release`, ' +
+      '`node .fork/sync-plugin-dir.mjs` and `node .fork/apply-patches.mjs`, then ' +
+      `\`git diff -- ${ROOTS.join(' ')}\`.`,
   );
   process.exit(1);
 }
