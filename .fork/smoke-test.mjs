@@ -58,16 +58,34 @@ function finish(ok, message) {
   }
   finished = true;
   clearTimeout(timer);
-  child.kill();
-  rmSync(root, {recursive: true, force: true});
-  if (ok) {
-    console.log(`smoke-test: OK, ${message}`);
-    process.exit(0);
+  // On Windows the server holds its working directory until it exits, so the
+  // directory goes only after the exit event. A failed cleanup is reported, not fatal.
+  const cleanupAndReport = () => {
+    try {
+      rmSync(root, {
+        recursive: true,
+        force: true,
+        maxRetries: 10,
+        retryDelay: 200,
+      });
+    } catch (err) {
+      console.error(`smoke-test: could not remove ${root}: ${err.message}`);
+    }
+    if (ok) {
+      console.log(`smoke-test: OK, ${message}`);
+      process.exit(0);
+    }
+    console.error(`smoke-test: FAILED, ${message}`);
+    console.error(`--- stdout ---\n${stdout.slice(0, MAX_STDERR)}`);
+    console.error(`--- stderr ---\n${stderr.slice(0, MAX_STDERR)}`);
+    process.exit(1);
+  };
+  if (child.exitCode === null && child.signalCode === null) {
+    child.once('exit', cleanupAndReport);
+    child.kill();
+  } else {
+    cleanupAndReport();
   }
-  console.error(`smoke-test: FAILED, ${message}`);
-  console.error(`--- stdout ---\n${stdout.slice(0, MAX_STDERR)}`);
-  console.error(`--- stderr ---\n${stderr.slice(0, MAX_STDERR)}`);
-  process.exit(1);
 }
 
 const timer = setTimeout(
