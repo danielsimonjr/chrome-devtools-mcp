@@ -6,59 +6,49 @@
 
 import fs from 'node:fs';
 
-import type {Tool} from '@modelcontextprotocol/sdk/types.js';
+import type {Options as YargsOptions} from 'yargs';
 
 import {
   mcpOptions,
   type ParsedArguments,
-} from '../build/src/config/mcp-options.js';
-import {buildFlag} from '../build/src/ToolHandler.js';
+} from '../out/Default/gen/src/config/mcp-options.js';
 import {
-  ToolCategory,
-  OFF_BY_DEFAULT_CATEGORIES,
-  labels,
-} from '../build/src/tools/categories.js';
-import {pageIdSchema} from '../build/src/tools/ToolDefinition.js';
-import {createTools} from '../build/src/tools/tools.js';
+  isCategoryOffByDefault,
+  categoryToFlagName,
+} from '../out/Default/gen/src/config/category-options.js';
+import {zod} from '../out/Default/gen/src/third_party/index.js';
+import {ToolCategory, labels} from '../out/Default/gen/src/tools/categories.js';
+import {isSlimTool} from '../out/Default/gen/src/tools/ToolDefinition.js';
+import type {AnyToolDefinition} from '../src/tools/ToolDefinition.js';
+import {
+  createTools,
+  requiresHiddenFlag,
+} from '../out/Default/gen/src/tools/tools.js';
 
 const OUTPUT_PATH = './docs/tool-reference.md';
 const SLIM_OUTPUT_PATH = './docs/slim-tool-reference.md';
-const README_PATH = './README.md';
-
-// Extend the MCP Tool type to include our annotations
-interface ToolWithAnnotations extends Tool {
-  annotations?: {
-    title?: string;
-    category?: typeof ToolCategory;
-    conditions?: string[];
-  };
-}
-
-interface ZodCheck {
-  kind: string;
-}
-
-interface ZodDef {
-  typeName: string;
-  checks?: ZodCheck[];
-  values?: string[];
-  type?: ZodSchema;
-  innerType?: ZodSchema;
-  schema?: ZodSchema;
-  defaultValue?: () => unknown;
-}
-
-interface ZodSchema {
-  _def: ZodDef;
-  description?: string;
-}
 
 interface TypeInfo {
-  type: string;
+  type?: string;
   enum?: string[];
   items?: TypeInfo;
   description?: string;
   default?: unknown;
+}
+
+interface ToolWithAnnotations {
+  name: string;
+  description: string;
+  inputSchema: {
+    type?: string;
+    properties?: Record<string, TypeInfo>;
+    required?: string[];
+  };
+  annotations?: {
+    title?: string;
+    category?: ToolCategory;
+    conditions?: Array<keyof ParsedArguments>;
+  };
 }
 
 function escapeHtmlTags(text: string): string {
@@ -95,9 +85,22 @@ function addCrossLinks(text: string, tools: ToolWithAnnotations[]): string {
   return result;
 }
 
+function hasOffByDefaultConditions(tool: ToolWithAnnotations): boolean {
+  for (const condition of tool.annotations?.conditions || []) {
+    if (condition === 'slim') {
+      continue;
+    }
+    const option = mcpOptions[condition];
+    if (!option || !('default' in option) || option.default !== true) {
+      return true;
+    }
+  }
+  return false;
+}
+
 function sortTools(a: ToolWithAnnotations, b: ToolWithAnnotations): number {
-  const aHasConditions = Boolean(a.annotations?.conditions?.length > 0);
-  const bHasConditions = Boolean(b.annotations?.conditions?.length > 0);
+  const aHasConditions = hasOffByDefaultConditions(a);
+  const bHasConditions = hasOffByDefaultConditions(b);
 
   if (aHasConditions && !bHasConditions) {
     return 1;
@@ -109,61 +112,20 @@ function sortTools(a: ToolWithAnnotations, b: ToolWithAnnotations): number {
   return a.name.localeCompare(b.name);
 }
 
-function generateToolsTOC(
-  categories: Record<string, ToolWithAnnotations[]>,
-  sortedCategories: string[],
-): string {
-  let toc = '';
-
-  for (const category of sortedCategories) {
-    const categoryTools = categories[category];
-    const categoryName = labels[category];
-    toc += `- **${categoryName}** (${categoryTools.length} tools)\n`;
-
-    // Sort tools within category for TOC
-    categoryTools.sort(sortTools);
-    for (const tool of categoryTools) {
-      const anchorLink = tool.name.toLowerCase();
-      toc += `  - [\`${tool.name}\`](docs/tool-reference.md#${anchorLink})\n`;
-    }
-  }
-
-  return toc;
-}
-
-function updateReadmeWithToolsTOC(toolsTOC: string): void {
-  const readmeContent = fs.readFileSync(README_PATH, 'utf8');
-
-  const beginMarker = '<!-- BEGIN AUTO GENERATED TOOLS -->';
-  const endMarker = '<!-- END AUTO GENERATED TOOLS -->';
-
-  const beginIndex = readmeContent.indexOf(beginMarker);
-  const endIndex = readmeContent.indexOf(endMarker);
-
-  if (beginIndex === -1 || endIndex === -1) {
-    console.warn('Could not find auto-generated tools markers in README.md');
-    return;
-  }
-
-  const before = readmeContent.substring(0, beginIndex + beginMarker.length);
-  const after = readmeContent.substring(endIndex);
-
-  const updatedContent = before + '\n\n' + toolsTOC + '\n' + after;
-
-  fs.writeFileSync(README_PATH, updatedContent);
-  console.log('Updated README.md with tools table of contents');
-}
-
 function generateConfigOptionsMarkdown(): string {
   let markdown = '';
 
-  for (const [optionName, optionConfig] of Object.entries(mcpOptions)) {
+  for (const [optionName, optionConfig] of Object.entries(
+    mcpOptions as Record<string, Partial<YargsOptions>>,
+  )) {
     // Skip hidden options
     if (optionConfig.hidden) {
       continue;
     }
 
-    const aliasText = optionConfig.alias ? `, \`-${optionConfig.alias}\`` : '';
+    const aliasText = optionConfig.alias
+      ? `, \`${optionConfig.alias.length === 1 ? '-' : '--'}${optionConfig.alias}\``
+      : '';
     const description = optionConfig.description || optionConfig.describe || '';
 
     // Convert camelCase to dash-case
@@ -187,8 +149,13 @@ function generateConfigOptionsMarkdown(): string {
       markdown += `  - **Choices:** ${optionConfig.choices.map(c => `\`${c}\``).join(', ')}\n`;
     }
 
-    // Add default if available
-    markdown += `  - **Default:** \`${optionConfig.default ?? 'false'}\`\n`;
+    const defaultValue =
+      optionConfig.defaultDescription ?? optionConfig.default;
+    if (defaultValue !== undefined) {
+      markdown += `  - **Default:** \`${defaultValue}\`\n`;
+    } else if (optionConfig.type === 'boolean') {
+      markdown += `  - **Default:** \`false\`\n`;
+    }
 
     markdown += '\n';
   }
@@ -196,8 +163,9 @@ function generateConfigOptionsMarkdown(): string {
   return markdown.trim();
 }
 
-function updateReadmeWithOptionsMarkdown(optionsMarkdown: string): void {
-  const readmeContent = fs.readFileSync(README_PATH, 'utf8');
+function updateConfigurationWithOptionsMarkdown(optionsMarkdown: string): void {
+  const configPath = './docs/configuration.md';
+  const readmeContent = fs.readFileSync(configPath, 'utf8');
 
   const beginMarker = '<!-- BEGIN AUTO GENERATED OPTIONS -->';
   const endMarker = '<!-- END AUTO GENERATED OPTIONS -->';
@@ -206,7 +174,9 @@ function updateReadmeWithOptionsMarkdown(optionsMarkdown: string): void {
   const endIndex = readmeContent.indexOf(endMarker);
 
   if (beginIndex === -1 || endIndex === -1) {
-    console.warn('Could not find auto-generated options markers in README.md');
+    console.warn(
+      'Could not find auto-generated options markers in ./docs/configuration.md',
+    );
     return;
   }
 
@@ -215,82 +185,8 @@ function updateReadmeWithOptionsMarkdown(optionsMarkdown: string): void {
 
   const updatedContent = before + '\n\n' + optionsMarkdown + '\n\n' + after;
 
-  fs.writeFileSync(README_PATH, updatedContent);
-  console.log('Updated README.md with options markdown');
-}
-
-// Helper to convert Zod schema to JSON schema-like object for docs
-function getZodTypeInfo(schema: ZodSchema): TypeInfo {
-  let description = schema.description;
-  let def = schema._def;
-  let defaultValue: unknown;
-
-  // Unwrap optional/default/effects
-  while (
-    def.typeName === 'ZodOptional' ||
-    def.typeName === 'ZodDefault' ||
-    def.typeName === 'ZodEffects'
-  ) {
-    if (def.typeName === 'ZodDefault' && def.defaultValue) {
-      defaultValue = def.defaultValue();
-    }
-    const next = def.innerType || def.schema;
-    if (!next) {
-      break;
-    }
-    schema = next;
-    def = schema._def;
-    if (!description && schema.description) {
-      description = schema.description;
-    }
-  }
-
-  const result: TypeInfo = {type: 'unknown'};
-  if (description) {
-    result.description = description;
-  }
-  if (defaultValue !== undefined) {
-    result.default = defaultValue;
-  }
-
-  switch (def.typeName) {
-    case 'ZodString':
-      result.type = 'string';
-      break;
-    case 'ZodNumber':
-      result.type = def.checks?.some((c: ZodCheck) => c.kind === 'int')
-        ? 'integer'
-        : 'number';
-      break;
-    case 'ZodBoolean':
-      result.type = 'boolean';
-      break;
-    case 'ZodEnum':
-      result.type = 'string';
-      result.enum = def.values;
-      break;
-    case 'ZodArray':
-      result.type = 'array';
-      if (def.type) {
-        result.items = getZodTypeInfo(def.type);
-      }
-      break;
-    default:
-      result.type = 'unknown';
-  }
-  return result;
-}
-
-function isRequired(schema: ZodSchema): boolean {
-  let def = schema._def;
-  while (def.typeName === 'ZodEffects') {
-    if (!def.schema) {
-      break;
-    }
-    schema = def.schema;
-    def = schema._def;
-  }
-  return def.typeName !== 'ZodOptional' && def.typeName !== 'ZodDefault';
+  fs.writeFileSync(configPath, updatedContent);
+  console.log('Updated configuration.md with options markdown');
 }
 
 async function generateReference(
@@ -331,8 +227,8 @@ async function generateReference(
 
     markdown += `## ${categoryName}\n\n`;
 
-    if (OFF_BY_DEFAULT_CATEGORIES.includes(category)) {
-      const flagName = `--${buildFlag(category)}`;
+    if (isCategoryOffByDefault(category)) {
+      const flagName = `--${categoryToFlagName(category)}`;
 
       markdown += `> NOTE: The ${categoryName} category is not active by default. Use the '${flagName}' flag.\n\n`;
     }
@@ -349,15 +245,21 @@ async function generateReference(
 
         const requiredFlags: string[] = [];
 
-        const isOffByDefault = OFF_BY_DEFAULT_CATEGORIES.includes(category);
+        const isOffByDefault = isCategoryOffByDefault(category);
         if (isOffByDefault) {
-          const categoryFlag = buildFlag(category);
+          const categoryFlag = categoryToFlagName(category);
           requiredFlags.push(`--${categoryFlag}=true`);
         }
 
         const conditions = tool.annotations?.conditions || [];
         for (const condition of conditions) {
-          requiredFlags.push(`--${condition}=true`);
+          if (condition === 'slim') {
+            continue;
+          }
+          const option = mcpOptions[condition];
+          if (!option || !('default' in option) || option.default !== true) {
+            requiredFlags.push(`--${condition}=true`);
+          }
         }
 
         if (requiredFlags.length > 0) {
@@ -434,13 +336,17 @@ async function generateReference(
   );
 }
 
-// eslint-disable-next-line @typescript-eslint/no-explicit-any
-function getToolsAndCategories(tools: any, slim = false) {
+function getToolsAndCategories(tools: AnyToolDefinition[]) {
   // Convert ToolDefinitions to ToolWithAnnotations
   const toolsWithAnnotations: ToolWithAnnotations[] = tools
     .filter(tool => {
       // Skipping in_page tools as they are not launched yet
       if (tool.annotations.category === ToolCategory.IN_PAGE) {
+        return false;
+      }
+
+      // Skipping tools behind internal flags.
+      if (requiresHiddenFlag(tool)) {
         return false;
       }
 
@@ -453,31 +359,14 @@ function getToolsAndCategories(tools: any, slim = false) {
       return true;
     })
     .map(tool => {
-      const properties: Record<string, TypeInfo> = {};
-      const required: string[] = [];
-
-      const toolSchema = {
-        ...tool.schema,
-        ...(tool.pageScoped && !slim ? pageIdSchema : {}),
-      };
-      for (const [key, schema] of Object.entries(
-        toolSchema as unknown as Record<string, ZodSchema>,
-      )) {
-        const info = getZodTypeInfo(schema);
-        properties[key] = info;
-        if (isRequired(schema)) {
-          required.push(key);
-        }
-      }
+      const inputSchema = zod.toJSONSchema(zod.object(tool.schema), {
+        io: 'input',
+      }) as ToolWithAnnotations['inputSchema'];
 
       return {
         name: tool.name,
         description: tool.description,
-        inputSchema: {
-          type: 'object',
-          properties,
-          required,
-        },
+        inputSchema,
         annotations: tool.annotations,
       };
     });
@@ -494,8 +383,8 @@ function getToolsAndCategories(tools: any, slim = false) {
   // Sort categories using the enum order
   const categoryOrder = Object.values(ToolCategory);
   const sortedCategories = Object.keys(categories).sort((a, b) => {
-    const aOff = OFF_BY_DEFAULT_CATEGORIES.includes(a as ToolCategory);
-    const bOff = OFF_BY_DEFAULT_CATEGORIES.includes(b as ToolCategory);
+    const aOff = isCategoryOffByDefault(a);
+    const bOff = isCategoryOffByDefault(b);
 
     if (aOff !== bOff) {
       return aOff ? 1 : -1;
@@ -522,12 +411,16 @@ function getToolsAndCategories(tools: any, slim = false) {
 async function generateToolDocumentation(): Promise<void> {
   try {
     console.log('Generating tool documentation from definitions...');
+    // Returns both the regular and the slim tools.
+    const tools = createTools({
+      pageIdRouting: true,
+      categoryExtensions: true,
+      maxNavigationSaved: mcpOptions.maxNavigationSaved.default,
+    } as ParsedArguments);
 
     {
       const {toolsWithAnnotations, categories, sortedCategories} =
-        getToolsAndCategories(
-          createTools({slim: false, pageIdRouting: true} as ParsedArguments),
-        );
+        getToolsAndCategories(tools.filter(tool => !isSlimTool(tool)));
       await generateReference(
         'Chrome DevTools MCP Tool Reference',
         OUTPUT_PATH,
@@ -535,18 +428,11 @@ async function generateToolDocumentation(): Promise<void> {
         categories,
         sortedCategories,
       );
-
-      // Generate tools TOC and update README
-      const toolsTOC = generateToolsTOC(categories, sortedCategories);
-      updateReadmeWithToolsTOC(toolsTOC);
     }
 
     {
       const {toolsWithAnnotations, categories, sortedCategories} =
-        getToolsAndCategories(
-          createTools({slim: true} as ParsedArguments),
-          true,
-        );
+        getToolsAndCategories(tools.filter(tool => isSlimTool(tool)));
       await generateReference(
         'Chrome DevTools MCP Slim Tool Reference',
         SLIM_OUTPUT_PATH,
@@ -558,7 +444,7 @@ async function generateToolDocumentation(): Promise<void> {
 
     // Generate and update configuration options
     const optionsMarkdown = generateConfigOptionsMarkdown();
-    updateReadmeWithOptionsMarkdown(optionsMarkdown);
+    updateConfigurationWithOptionsMarkdown(optionsMarkdown);
     process.exit(0);
   } catch (error) {
     console.error('Error generating documentation:', error);

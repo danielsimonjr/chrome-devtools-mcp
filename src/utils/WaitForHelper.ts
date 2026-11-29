@@ -4,7 +4,13 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
-import type {Page, Protocol, CdpPage, Dialog} from '../third_party/index.js';
+import type {
+  Target,
+  Page,
+  Protocol,
+  CdpPage,
+  Dialog,
+} from '../third_party/browser.js';
 import type {PredefinedNetworkConditions} from '../third_party/index.js';
 import {logger} from './logger.js';
 
@@ -13,6 +19,7 @@ export type DialogAction = 'accept' | 'dismiss' | string;
 export class WaitForHelper {
   #abortController = new AbortController();
   #page: CdpPage;
+  #publicPage: Page;
   #stableDomTimeout: number;
   #stableDomFor: number;
   #expectNavigationIn: number;
@@ -22,6 +29,8 @@ export class WaitForHelper {
   /** Track all dialogs as they pause the renderer. */
   #dialogDetected = false;
   #initialUrl: string;
+  #loadedNewDocument = false;
+  #openedPages = new Set<Target>();
 
   constructor(
     page: Page,
@@ -33,6 +42,7 @@ export class WaitForHelper {
     this.#expectNavigationIn = 100 * cpuTimeoutMultiplier;
     this.#navigationTimeout = 3000 * networkTimeoutMultiplier;
     this.#page = page as unknown as CdpPage;
+    this.#publicPage = page;
     this.#initialUrl = page.url();
   }
 
@@ -44,11 +54,11 @@ export class WaitForHelper {
   async waitForStableDom(): Promise<void> {
     // Bound the setup evaluation against the stable-DOM timeout. Without this
     // cap a paused renderer (e.g. an open dialog) would make evaluateHandle
-    // hang until protocolTimeout (default 180s) while the tool mutex is held.
+    // hang until protocolTimeout (default 180s) inside the context queue.
     using stableDomObserver = await Promise.race([
       this.#page.evaluateHandle(timeout => {
         let timeoutId: ReturnType<typeof setTimeout>;
-        function callback() {
+        function callback(): void {
           clearTimeout(timeoutId);
           timeoutId = setTimeout(() => {
             domObserver.resolver.resolve();
@@ -89,7 +99,7 @@ export class WaitForHelper {
       }
     });
 
-    return Promise.race([
+    return await Promise.race([
       stableDomObserver.evaluate(async observer => {
         return await observer.resolver.promise;
       }),
@@ -100,6 +110,9 @@ export class WaitForHelper {
   }
 
   timeout(time: number): Promise<void> {
+    if (this.#abortController.signal.aborted) {
+      return Promise.resolve();
+    }
     return new Promise<void>(res => {
       const id = setTimeout(res, time);
       this.#abortController.signal.addEventListener('abort', () => {
@@ -110,7 +123,7 @@ export class WaitForHelper {
   }
 
   async waitForEventsAfterAction(
-    action: () => Promise<unknown>,
+    action: (signal: AbortSignal) => Promise<unknown>,
     options?: {
       timeout?: number;
       waitForStableDom?: boolean;
@@ -124,19 +137,15 @@ export class WaitForHelper {
     }
     const dialogHandler = (
       dialog: Pick<Dialog, 'accept' | 'dismiss' | 'type'>,
-    ) => {
+    ): void => {
       this.#dialogDetected = true;
-
-      if (!options?.handleDialog) {
-        return;
-      }
 
       let actionToTake: DialogAction | undefined;
 
-      if (typeof options.handleDialog === 'object') {
+      if (typeof options?.handleDialog === 'object') {
         actionToTake = options.handleDialog[dialog.type()];
       } else {
-        actionToTake = options.handleDialog;
+        actionToTake = options?.handleDialog;
       }
 
       if (actionToTake) {
@@ -148,6 +157,10 @@ export class WaitForHelper {
         } else {
           void dialog.accept(actionToTake);
         }
+      } else {
+        this.#abortController.abort(
+          new Error('Action interrupted by a dialog'),
+        );
       }
     };
     this.#page.on('dialog', dialogHandler);
@@ -155,16 +168,42 @@ export class WaitForHelper {
       this.#page.off('dialog', dialogHandler);
     });
 
+    const popupHandler = (page: Page | null): void => {
+      if (page) {
+        this.#openedPages.add(page.target());
+      }
+    };
+    this.#publicPage.on('popup', popupHandler);
+    this.#abortController.signal.addEventListener('abort', () => {
+      this.#publicPage.off('popup', popupHandler);
+    });
+
+    // CDP reports each new document the main frame commits, a reload or a
+    // back/forward cache restore included, with `Page.frameNavigated`, while
+    // a same-document navigation comes as `Page.navigatedWithinDocument`.
+    const frameNavigatedHandler = (
+      event: Protocol.Page.FrameNavigatedEvent,
+    ): void => {
+      if (!event.frame.parentId) {
+        this.#loadedNewDocument = true;
+      }
+    };
+    const client = this.#page._client();
+    client.on('Page.frameNavigated', frameNavigatedHandler);
+    this.#abortController.signal.addEventListener('abort', () => {
+      client.off('Page.frameNavigated', frameNavigatedHandler);
+    });
+
     // A scoped AbortController used to clean up navigation probe listeners.
     // When aborted (either after navigation detection finishes or if this.#abortController
-    // aborts), it removes the CDP Page.frameStartedNavigating listener and automatically
+    // aborts), it removes CDP navigation probe listeners and automatically
     // detaches the abort listener from this.#abortController.signal.
     const navigationAbortController = new AbortController();
     const navigationStartedResolvers = Promise.withResolvers<boolean>();
 
     const navigationListener = (
       event: Protocol.Page.FrameStartedNavigatingEvent,
-    ) => {
+    ): void => {
       if (event.frameId !== this.#page.mainFrame()._id) {
         return;
       }
@@ -177,12 +216,25 @@ export class WaitForHelper {
 
       navigationStartedResolvers.resolve(true);
     };
+    const requestedNavigationListener = (
+      event: Protocol.Page.FrameRequestedNavigationEvent,
+    ): void => {
+      if (event.frameId === this.#page.mainFrame()._id) {
+        navigationStartedResolvers.resolve(true);
+      }
+    };
 
     this.#page._client().on('Page.frameStartedNavigating', navigationListener);
+    this.#page
+      ._client()
+      .on('Page.frameRequestedNavigation', requestedNavigationListener);
     navigationAbortController.signal.addEventListener('abort', () => {
       this.#page
         ._client()
         .off('Page.frameStartedNavigating', navigationListener);
+      this.#page
+        ._client()
+        .off('Page.frameRequestedNavigation', requestedNavigationListener);
     });
     this.#abortController.signal.addEventListener(
       'abort',
@@ -199,7 +251,7 @@ export class WaitForHelper {
     // If no navigation occurs, this.#abortController will cancel it in the finally block.
     const navigationFinished = this.#page
       .waitForNavigation({
-        timeout: options?.timeout ?? this.#navigationTimeout,
+        timeout: 0,
         signal: this.#abortController.signal,
         ignoreSameDocumentNavigation: true,
       })
@@ -218,7 +270,7 @@ export class WaitForHelper {
       });
 
     try {
-      await action();
+      await action(this.#abortController.signal);
     } catch (error) {
       // Clear up pending promises
       this.#abortController.abort();
@@ -240,7 +292,10 @@ export class WaitForHelper {
       // Only await navigation if one was actually initiated; otherwise, the
       // pending waitForNavigation promise will be cancelled when this.#abortController aborts.
       if (navigationStarted) {
-        await navigationFinished;
+        await Promise.race([
+          navigationFinished,
+          this.timeout(options?.timeout ?? this.#navigationTimeout),
+        ]);
       }
 
       if (this.#dialogDetected) {
@@ -264,10 +319,11 @@ export class WaitForHelper {
   #getResult(): WaitForEventsResult {
     const urlAfterAction = this.#page.url();
     return {
-      ...(urlAfterAction !== this.#initialUrl
+      ...(urlAfterAction !== this.#initialUrl || this.#loadedNewDocument
         ? {navigatedToUrl: urlAfterAction}
         : {}),
       dialogHandled: this.#dialogHandled,
+      ...(this.#openedPages.size ? {openedPages: this.#openedPages} : {}),
     };
   }
 }
@@ -282,6 +338,7 @@ export interface WaitForEventsResult {
    * Whether a dialog was automatically handled during the action.
    */
   dialogHandled?: boolean;
+  openedPages?: Set<Target>;
 }
 
 export function getNetworkMultiplierFromString(

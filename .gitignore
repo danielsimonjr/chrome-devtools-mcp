@@ -88,11 +88,11 @@ web_modules/
 
 # Next.js build output
 .next
-out
+/out
 
 # Nuxt.js build / generate output
 .nuxt
-dist
+/dist
 
 # Gatsby files
 .cache/
@@ -144,7 +144,7 @@ dist
 .pnp.*
 
 # Build output directory
-build/
+/build/
 
 log.txt
 
@@ -152,5 +152,16 @@ log.txt
 
 mcp-heap-profiles/
 
-# Fork: plugin/ ships the bundled runtime for git-subdir installs.
-!plugin/build/
+# gclient and depot_tools
+/build
+/build_overrides
+/buildtools
+third_party/.cipd/
+third_party/.gclient*
+third_party/.gcs_entries
+third_party/cpython3
+third_party/depot_tools/
+third_party/inspector_protocol
+third_party/ninja
+third_party/node
+third_party/typescript

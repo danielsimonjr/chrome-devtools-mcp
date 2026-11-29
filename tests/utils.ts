@@ -4,36 +4,62 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+import './setupDevTools.js';
+
 import assert from 'node:assert';
 import {spawn, type ChildProcess} from 'node:child_process';
+import crypto from 'node:crypto';
+import fs from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
+import {after, type TestContext} from 'node:test';
 
-import type {CallToolResult} from '@modelcontextprotocol/sdk/types.js';
-
-import type {Browser} from 'puppeteer';
-import puppeteer, {Locator} from 'puppeteer';
-import type {
-  Frame,
-  HTTPRequest,
-  HTTPResponse,
-  LaunchOptions,
-  Page,
-  Target,
-} from 'puppeteer-core';
 import sinon from 'sinon';
 
 import type {ParsedArguments} from '../src/config/mcp-options.js';
-import {McpContext} from '../src/McpContext.js';
+import {stopDaemon} from '../src/daemon/client.js';
+import {isDaemonRunning} from '../src/daemon/utils.js';
+import {McpContext, type McpContextOptions} from '../src/McpContext.js';
 import {McpResponse} from '../src/McpResponse.js';
+import {HeapSnapshotManager} from '../src/processors/HeapSnapshotManager.js';
+import {TaskRunner} from '../src/utils/TaskRunner.js';
 import {TextSnapshot} from '../src/TextSnapshot.js';
-import {DevTools} from '../src/third_party/index.js';
+import type {CallToolResult} from '../src/third_party/index.js';
+import {
+  BrowserEnum,
+  computeExecutablePath,
+  DevTools,
+  Locator,
+  puppeteer,
+  PUPPETEER_REVISIONS,
+  type Browser,
+  type Frame,
+  type HTTPRequest,
+  type HTTPResponse,
+  type LaunchOptions,
+  type Page,
+  type Protocol,
+  type Target,
+} from '../src/third_party/browser.js';
+import {getTempFilePath} from '../src/utils/files.js';
 import {stableIdSymbol} from '../src/utils/id.js';
 
-export function assertNoServiceWorkerReported(targets: Target[], id: string) {
+import {
+  createMockParsedArguments,
+  createMockPuppeteerBrowser,
+  createMockPuppeteerPage,
+  createMockServerConfig,
+  stripUndefined,
+} from './mocks.js';
+
+export function assertNoServiceWorkerReported(
+  targets: Target[],
+  id: string,
+): void {
   const target = targets.find(target => {
     return target.url().includes(id) && target.type() === 'service_worker';
   });
-  assert(target === undefined);
+  assert.strictEqual(target, undefined);
 }
 
 export function getTextContent(
@@ -55,7 +81,7 @@ export function getImageContent(content: CallToolResult['content'][number]): {
   throw new Error(`Expected image content but got ${content.type}`);
 }
 
-export function extractExtensionId(response: McpResponse) {
+export function extractExtensionId(response: McpResponse): string {
   const responseLine = response.responseLines[0];
   assert.ok(responseLine, 'Response should not be empty');
   const match = responseLine.match(/Extension installed\. Id: (.+)/);
@@ -64,8 +90,44 @@ export function extractExtensionId(response: McpResponse) {
   return extensionId;
 }
 
+export async function settle(): Promise<void> {
+  await new Promise(resolve => setImmediate(resolve));
+}
+
 const browsers = new Map<string, Browser>();
 let context: McpContext | undefined;
+
+async function closeBrowserSafely(browser: Browser): Promise<void> {
+  let timeoutId: ReturnType<typeof setTimeout> | undefined;
+  try {
+    await Promise.race([
+      browser.close(),
+      new Promise<never>((_, reject) => {
+        timeoutId = setTimeout(
+          () => reject(new Error('browser.close timeout')),
+          2000,
+        );
+      }),
+    ]);
+  } catch {
+    browser.process()?.kill('SIGKILL');
+  } finally {
+    clearTimeout(timeoutId);
+  }
+}
+
+async function closeAllBrowsers(): Promise<void> {
+  if (browsers.size === 0) {
+    return;
+  }
+  const openBrowsers = Array.from(browsers.values());
+  browsers.clear();
+  await Promise.all(openBrowsers.map(browser => closeBrowserSafely(browser)));
+}
+
+after(async () => {
+  await closeAllBrowsers();
+});
 
 export async function withBrowser(
   cb: (browser: Browser, page: Page) => Promise<void>,
@@ -77,12 +139,11 @@ export async function withBrowser(
     blockedUrlPattern?: string[];
     allowedUrlPattern?: string[];
   } = {},
-) {
+): Promise<void> {
   let attempt = 1;
   while (attempt <= 3) {
     const launchOptions: LaunchOptions = {
-      executablePath:
-        options.executablePath ?? process.env.PUPPETEER_EXECUTABLE_PATH,
+      executablePath: options.executablePath ?? (await getExecutablePath()),
       headless: !options.debug,
       defaultViewport: null,
       devtools: options.autoOpenDevTools ?? false,
@@ -101,6 +162,7 @@ export async function withBrowser(
       browsers.set(key, browser);
     }
 
+    let runTimeoutId: ReturnType<typeof setTimeout> | undefined;
     try {
       await Promise.race([
         (async () => {
@@ -116,30 +178,23 @@ export async function withBrowser(
 
           await cb(browser, newPage);
         })(),
-        new Promise((_, reject) =>
-          setTimeout(
+        new Promise<never>((_, reject) => {
+          runTimeoutId = setTimeout(
             () => reject(new Error('withBrowser timeout exceeded')),
             60000,
-          ),
-        ),
+          );
+        }),
       ]);
       return;
     } catch (error) {
       browsers.delete(key);
-      try {
-        await Promise.race([
-          browser.close(),
-          new Promise((_, reject) =>
-            setTimeout(() => reject(new Error('browser.close timeout')), 2000),
-          ),
-        ]);
-      } catch {
-        browser.process()?.kill('SIGKILL');
-      }
+      await closeBrowserSafely(browser);
 
       const isRetryable =
         error instanceof Error &&
         (error.message === 'withBrowser timeout exceeded' ||
+          error.message.includes('Navigation timeout') ||
+          error.message.includes("Couldn't fetch install info") ||
           error.message.includes('closed') ||
           error.message.includes('crash') ||
           error.message.includes('hang'));
@@ -149,16 +204,46 @@ export async function withBrowser(
       }
       attempt++;
       await new Promise(r => setTimeout(r, 1000));
+    } finally {
+      clearTimeout(runTimeoutId);
     }
   }
 }
 
+/**
+ * Creates an McpContext that is already connected to `browser`.
+ */
+export async function createConnectedMcpContext(
+  browser: Browser,
+  options: Omit<McpContextOptions, 'getBrowser' | 'taskRunner'> & {
+    taskRunner?: TaskRunner;
+  },
+  locatorClass?: typeof Locator,
+): Promise<McpContext> {
+  const context = McpContext.create(
+    undefined,
+    {
+      taskRunner: new TaskRunner(),
+      ...options,
+      getBrowser: async () => browser,
+    },
+    locatorClass,
+  );
+  await context.ensureBrowser();
+  return context;
+}
+
 export async function withMcpContext(
-  cb: (response: McpResponse, context: McpContext) => Promise<void>,
+  cb: (
+    response: McpResponse,
+    context: McpContext,
+    args: ParsedArguments,
+  ) => Promise<void>,
   options: {
     debug?: boolean;
     autoOpenDevTools?: boolean;
     performanceCrux?: boolean;
+    sourceMaps?: boolean;
     executablePath?: string;
     args?: string[];
     blockedUrlPattern?: string[];
@@ -167,33 +252,48 @@ export async function withMcpContext(
     navigationTimeout?: number;
   } = {},
   args: Partial<ParsedArguments> = {},
-) {
+): Promise<void> {
   await withBrowser(async browser => {
     TextSnapshot.resetCounter();
     McpContext.resetPageIdsForTesting();
-    const response = new McpResponse(args as ParsedArguments);
+    McpContext.resetWorkerIdsForTesting();
+    const parsedArgs = createMockParsedArguments(args);
+    const serverConfig = createMockServerConfig({
+      ...args,
+      ...stripUndefined({
+        performanceCrux: options.performanceCrux,
+        sourceMaps: options.sourceMaps,
+        allowedUrlPattern: options.allowedUrlPattern,
+        blockedUrlPattern: options.blockedUrlPattern,
+        allowUnrestrictedPaths: options.allowUnrestrictedPaths,
+      }),
+    });
+    const response = new McpResponse(serverConfig);
+    const heapSnapshotManager = new HeapSnapshotManager(new TaskRunner());
     if (context) {
       context.dispose();
     }
-    context = await McpContext.from(
+    context = await createConnectedMcpContext(
       browser,
-      undefined,
       {
-        experimentalDevToolsDebugging: false,
-        performanceCrux: options.performanceCrux ?? true,
-        allowList: options.allowedUrlPattern,
-        blocklist: options.blockedUrlPattern,
-        allowUnrestrictedPaths: options.allowUnrestrictedPaths ?? false,
+        config: serverConfig,
         navigationTimeout:
           options.navigationTimeout ??
           (process.platform === 'win32' ? 20000 : undefined),
+        heapSnapshotManager,
       },
       Locator,
     );
 
     response.setPage(context.getSelectedMcpPage());
 
-    await cb(response, context);
+    try {
+      await cb(response, context, parsedArgs);
+    } finally {
+      context.dispose();
+      heapSnapshotManager.dispose();
+      context = undefined;
+    }
   }, options);
 }
 
@@ -212,6 +312,7 @@ export function getMockRequest(
     frame?: Frame;
     redirectChain?: HTTPRequest[];
     headers?: Record<string, string>;
+    initiator?: Protocol.Network.Initiator;
   } = {},
 ): HTTPRequest {
   return {
@@ -258,6 +359,9 @@ export function getMockRequest(
     frame() {
       return options.frame ?? ({} as Frame);
     },
+    initiator() {
+      return options.initiator;
+    },
     [stableIdSymbol]: options.stableId ?? 1,
   } as unknown as HTTPRequest;
 }
@@ -300,6 +404,9 @@ export function html(
 }
 
 export function stabilizeStructuredContent(content: unknown): string {
+  if (typeof content === 'string') {
+    return stabilizeResponseOutput(content);
+  }
   const stabilize = (c: unknown): unknown => {
     if (typeof c === 'string') {
       return stabilizeResponseOutput(c);
@@ -324,7 +431,7 @@ export function stabilizeStructuredContent(content: unknown): string {
   return JSON.stringify(stabilize(content), null, 2);
 }
 
-export function stabilizeResponseOutput(text: unknown) {
+export function stabilizeResponseOutput(text: unknown): string {
   if (typeof text !== 'string') {
     throw new Error('Input must be string');
   }
@@ -369,80 +476,50 @@ export function getMockAggregatedIssue(): sinon.SinonStubbedInstance<DevTools.Ag
   return mockAggregatedIssue;
 }
 
-export function mockListener() {
-  const listeners: Record<string, Array<(data: unknown) => void>> = {};
-  return {
-    on(eventName: string, listener: (data: unknown) => void) {
-      if (listeners[eventName]) {
-        listeners[eventName].push(listener);
-      } else {
-        listeners[eventName] = [listener];
-      }
-    },
-    off(_eventName: string, _listener: (data: unknown) => void) {
-      // no-op
-    },
-    emit(eventName: string, data: unknown) {
-      for (const listener of listeners[eventName] ?? []) {
-        listener(data);
-      }
-    },
-  };
-}
-
-export function getMockPage(): Page {
-  const mainFrame = {} as Frame;
-  const cdpSession = {
-    ...mockListener(),
-    send: () => {
-      // no-op
-    },
-    target: () => ({_targetId: '<mock target ID>'}),
-  };
-  return {
-    mainFrame() {
-      return mainFrame;
-    },
-    ...mockListener(),
-    // @ts-expect-error internal API.
-    _client() {
-      return cdpSession;
-    },
-  } satisfies Page;
-}
-
 export function getMockBrowser(options?: {
   process?: ChildProcess | null;
   wsEndpoint?: string;
 }): Browser {
-  const pages = [getMockPage()];
-  return {
-    process() {
-      return options?.process ?? null;
-    },
-    wsEndpoint() {
-      return options?.wsEndpoint ?? '';
-    },
-    pages() {
-      return Promise.resolve(pages);
-    },
-    ...mockListener(),
-  } as Browser;
+  const page = createMockPuppeteerPage();
+  const browser = createMockPuppeteerBrowser();
+  browser.process.returns(options?.process ?? null);
+  browser.wsEndpoint.returns(options?.wsEndpoint ?? '');
+  browser.pages.resolves([page]);
+  return browser;
 }
 
-export const CLI_PATH = path.resolve('build/src/bin/chrome-devtools.js');
+export async function getExecutablePath(): Promise<string> {
+  return (
+    process.env['PUPPETEER_EXECUTABLE_PATH'] ||
+    computeExecutablePath({
+      cacheDir:
+        process.env['PUPPETEER_CACHE_DIR'] ||
+        path.join(os.homedir(), '.cache', 'puppeteer'),
+      browser: BrowserEnum.CHROME,
+      buildId: PUPPETEER_REVISIONS.chrome,
+    })
+  );
+}
+
+export const CLI_PATH: string = path.resolve(
+  import.meta.dirname,
+  '../src/bin/chrome-devtools.js',
+);
 
 export async function runCli(
   args: string[],
   sessionId?: string,
+  options?: {cwd?: string},
 ): Promise<{status: number | null; stdout: string; stderr: string}> {
-  return new Promise((resolve, reject) => {
+  return await new Promise((resolve, reject) => {
     const finalArgs = [...args];
     if (sessionId) {
-      finalArgs.push('--sessionId', sessionId);
+      // Prepend so that the flag is not swallowed by a trailing `--`.
+      finalArgs.unshift('--sessionId', sessionId);
     }
-    const child = spawn('node', [CLI_PATH, ...finalArgs], {
+    const child = spawn(process.execPath, [CLI_PATH, ...finalArgs], {
       env: process.env,
+      cwd: options?.cwd,
     });
     let stdout = '';
     let stderr = '';
@@ -459,7 +536,23 @@ export async function runCli(
   });
 }
 
-export async function assertDaemonIsNotRunning(sessionId?: string) {
+/**
+ * Runs `chrome-devtools start` for tests that use the browser. Passes
+ * `PUPPETEER_EXECUTABLE_PATH` as `--executablePath` when it is set.
+ */
+export async function startCli(
+  sessionId: string,
+  args: string[] = [],
+  options?: {cwd?: string},
+): Promise<{status: number | null; stdout: string; stderr: string}> {
+  const chromePath = process.env['PUPPETEER_EXECUTABLE_PATH'];
+  const pathArgs = chromePath ? [`--executablePath=${chromePath}`] : [];
+  return await runCli(['start', ...args, ...pathArgs], sessionId, options);
+}
+
+export async function assertDaemonIsNotRunning(
+  sessionId?: string,
+): Promise<void> {
   const result = await runCli(['status'], sessionId);
   assert.strictEqual(
     result.stdout,
@@ -467,7 +560,28 @@ export async function assertDaemonIsNotRunning(sessionId?: string) {
   );
 }
 
-export async function assertDaemonIsRunning(sessionId?: string) {
+/**
+ * Stops the daemon in-process. Use it for test cleanup: it does not spawn
+ * a CLI process, which takes about a second per call.
+ */
+export async function stopDaemonForCleanup(sessionId: string): Promise<void> {
+  await stopDaemon(sessionId);
+  assert.ok(!isDaemonRunning(sessionId), 'daemon is still running');
+}
+
+/**
+ * Creates a new CLI session ID for one test and stops its daemon after the
+ * test. Each test gets its own session, so tests can run concurrently.
+ */
+export function createCliSession(t: TestContext): string {
+  const sessionId = crypto.randomUUID();
+  t.after(async () => {
+    await stopDaemonForCleanup(sessionId);
+  });
+  return sessionId;
+}
+
+export async function assertDaemonIsRunning(sessionId?: string): Promise<void> {
   const result = await runCli(['status'], sessionId);
   assert.ok(
     result.stdout.startsWith('chrome-devtools-mcp daemon is running.\n'),
@@ -478,7 +592,7 @@ export async function assertDaemonIsRunning(sessionId?: string) {
 export async function waitExecutionFor(
   func: () => Promise<void>,
   timeout: number,
-) {
+): Promise<void> {
   const start = Date.now();
   while (Date.now() - start < 10000) {
     try {
@@ -490,4 +604,62 @@ export async function waitExecutionFor(
   }
 
   throw new Error(`Timeout of ${timeout} reached.`);
+}
+
+export function createTempDir(
+  prefix = 'chrome-devtools-test-',
+  baseDir: string = os.tmpdir(),
+): {
+  path: string;
+  [Symbol.dispose]: () => void;
+} {
+  const dirPath = fs.mkdtempSync(path.join(baseDir, prefix));
+  return {
+    path: dirPath,
+    [Symbol.dispose](): void {
+      try {
+        fs.rmSync(dirPath, {recursive: true, force: true});
+      } catch {
+        // ignore
+      }
+    },
+  };
+}
+
+export function createTempFile(
+  content: string,
+  fileName: string,
+  baseDir: string = os.tmpdir(),
+): {
+  path: string;
+  [Symbol.dispose]: () => void;
+} {
+  const dirPath = fs.mkdtempSync(
+    path.join(baseDir, 'chrome-devtools-test-file-'),
+  );
+  const filePath = path.join(dirPath, fileName);
+  fs.writeFileSync(filePath, content);
+  return {
+    path: filePath,
+    [Symbol.dispose](): void {
+      try {
+        fs.rmSync(dirPath, {recursive: true, force: true});
+      } catch {
+        // ignore
+      }
+    },
+  };
+}
+
+export async function createDisposableTempFile(filename: string): Promise<{
+  path: string;
+  [Symbol.dispose]: () => void;
+}> {
+  const filepath = await getTempFilePath(filename);
+  return {
+    path: filepath,
+    [Symbol.dispose](): void {
+      fs.rmSync(path.dirname(filepath), {recursive: true, force: true});
+    },
+  };
 }

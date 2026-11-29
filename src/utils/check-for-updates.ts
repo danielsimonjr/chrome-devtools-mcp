@@ -10,7 +10,7 @@ import os from 'node:os';
 import path from 'node:path';
 import process from 'node:process';
 
-import {semver} from '../third_party/index.js';
+import {semver} from '../third_party/cli.js';
 import {VERSION} from '../version.js';
 
 /**
@@ -19,12 +19,12 @@ import {VERSION} from '../version.js';
  */
 let isChecking = false;
 
-/** @internal Reset flag for tests only. */
-export function resetUpdateCheckFlagForTesting() {
+/** @internal */
+export function resetUpdateCheckFlagForTesting(): void {
   isChecking = false;
 }
 
-export async function checkForUpdates(message: string) {
+export async function checkForUpdates(message: string): Promise<void> {
   if (isChecking || process.env['CHROME_DEVTOOLS_MCP_NO_UPDATE_CHECKS']) {
     return;
   }
@@ -42,7 +42,13 @@ export async function checkForUpdates(message: string) {
   try {
     stats = await fs.stat(cachePath);
     const data = await fs.readFile(cachePath, 'utf8');
-    cachedVersion = JSON.parse(data).version;
+    const version: unknown = JSON.parse(data).version;
+    // A cache entry that is not a valid version would make `semver.lt` throw
+    // before the refresh below runs, so every start would fail on the same
+    // file. Ignore such an entry and let the refresh replace it.
+    if (typeof version === 'string' && semver.valid(version)) {
+      cachedVersion = version;
+    }
   } catch {
     // Ignore errors reading cache.
   }

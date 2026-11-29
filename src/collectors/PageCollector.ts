@@ -5,20 +5,20 @@
  */
 
 import {FakeIssuesManager} from '../devtools/DevtoolsUtils.js';
-import type {
-  CDPSession,
-  ConsoleMessage,
-  Protocol,
-  Issue,
-} from '../third_party/index.js';
-import {DevTools} from '../third_party/index.js';
 import {
+  DevTools,
+  FrameEvent,
+  type CDPSession,
+  type ConsoleMessage,
+  type Protocol,
+  type Issue,
   type Frame,
   type Handler,
   type HTTPRequest,
   type Page,
   type PageEvents as PuppeteerPageEvents,
-} from '../third_party/index.js';
+  type RemoteException,
+} from '../third_party/browser.js';
 import {
   createIdGenerator,
   stableIdSymbol,
@@ -26,13 +26,65 @@ import {
 } from '../utils/id.js';
 import {logger} from '../utils/logger.js';
 
+import {DEFAULT_MAX_NAVIGATION_SAVED} from './constants.js';
+
 export class UncaughtError {
   readonly details: Protocol.Runtime.ExceptionDetails;
   readonly targetId: string;
+  readonly session?: CDPSession;
+  /**
+   * True when the exception was thrown by another target than the page that
+   * reported it, such as a dedicated worker. The page's DevTools universe
+   * cannot resolve the scripts of that target.
+   */
+  readonly fromOtherTarget: boolean;
 
-  constructor(details: Protocol.Runtime.ExceptionDetails, targetId: string) {
+  constructor(
+    details: Protocol.Runtime.ExceptionDetails,
+    targetId: string,
+    session?: CDPSession,
+    fromOtherTarget = false,
+  ) {
     this.details = details;
     this.targetId = targetId;
+    this.session = session;
+    this.fromOtherTarget = fromOtherTarget;
+  }
+
+  /**
+   * Builds an `UncaughtError` from a Puppeteer `exception` event, or returns
+   * `undefined` when the raw exception details are not available.
+   */
+  static fromException(
+    exception: RemoteException,
+    targetId: string,
+    session: CDPSession,
+  ): UncaughtError | undefined {
+    const details: Protocol.Runtime.ExceptionDetails | undefined =
+      // @ts-expect-error use internal Puppeteer API to get raw exception details.
+      exception._rawExceptionDetails();
+    if (!details) {
+      return undefined;
+    }
+    const handle = exception.handle();
+    // Keep the exception object alive so its stack and cause resolve later.
+    handle?.move();
+    // Exceptions of dedicated workers are forwarded to the page. Their objects
+    // and scripts belong to the worker session and target, not the page.
+    const handleSession: CDPSession =
+      // @ts-expect-error use internal Puppeteer API to get the handle session.
+      handle?.client ?? session;
+    if (handleSession === session) {
+      return new UncaughtError(details, targetId, session);
+    }
+    let handleTargetId = targetId;
+    try {
+      // @ts-expect-error use internal Puppeteer API to get target ID
+      handleTargetId = handleSession.target()._targetId;
+    } catch {
+      // `target()` throws for a session without a target; keep the given target.
+    }
+    return new UncaughtError(details, handleTargetId, handleSession, true);
   }
 }
 
@@ -42,13 +94,28 @@ interface PageEvents extends PuppeteerPageEvents {
 }
 
 export type ListenerMap<EventMap extends PageEvents = PageEvents> = {
-  [K in keyof EventMap]?: (event: EventMap[K]) => void;
+  [
+    K in keyof EventMap as string extends K
+      ? never
+      : number extends K
+        ? never
+        : symbol extends K
+          ? never
+          : K
+  ]?: (event: EventMap[K]) => void;
 };
+
+export interface PageCollectorOptions {
+  maxResourcesPerNavigation?: number;
+  maxNavigationSaved?: number;
+}
 
 export class PageCollector<T> {
   protected pptrPage: Page;
   #listeners?: ListenerMap<PageEvents>;
-  protected maxNavigationSaved = 3;
+  #pendingSameDocumentNavigation = false;
+  #frameNavigatedWithinDocumentTarget?: Frame;
+  protected readonly maxNavigationSaved: number;
 
   /**
    * This maps a Page to a list of navigations with a sub-list
@@ -60,9 +127,14 @@ export class PageCollector<T> {
   constructor(
     page: Page,
     listeners: (collector: (item: T) => void) => ListenerMap<PageEvents>,
-    maxResourcesPerNavigation?: number,
+    {
+      maxResourcesPerNavigation,
+      maxNavigationSaved = DEFAULT_MAX_NAVIGATION_SAVED,
+    }: PageCollectorOptions = {},
   ) {
     this.pptrPage = page;
+    this.maxNavigationSaved = maxNavigationSaved;
+    this.#attachFrameNavigatedWithinDocumentListener();
 
     const idGenerator = createIdGenerator();
 
@@ -86,6 +158,18 @@ export class PageCollector<T> {
       if (frame !== this.pptrPage.mainFrame()) {
         return;
       }
+      // Re-attach the listener to the current main frame: a cross-document
+      // navigation may have replaced the frame object, so the reference
+      // captured at construction time would be stale.
+      this.#attachFrameNavigatedWithinDocumentListener();
+      // Same-document (SPA) navigations also emit `framenavigated`, but they
+      // must not rotate the retained history. Puppeteer emits
+      // `FrameNavigatedWithinDocument` right before `FrameNavigated` for such
+      // navigations, so consume the flag here to skip the split.
+      if (this.#pendingSameDocumentNavigation) {
+        this.#pendingSameDocumentNavigation = false;
+        return;
+      }
       this.splitAfterNavigation();
     };
 
@@ -96,7 +180,8 @@ export class PageCollector<T> {
     this.#listeners = listenerMap;
   }
 
-  dispose() {
+  dispose(): void {
+    this.#detachFrameNavigatedWithinDocumentListener();
     if (this.#listeners) {
       for (const [name, listener] of Object.entries(this.#listeners)) {
         this.pptrPage.off(name, listener as Handler<unknown>);
@@ -104,7 +189,33 @@ export class PageCollector<T> {
     }
   }
 
-  protected splitAfterNavigation() {
+  // Puppeteer emits this right before the page-level navigation event for
+  // same-document (SPA) navigations, which lets `framenavigated` skip the
+  // history rotation for those navigations.
+  #onFrameNavigatedWithinDocument = (): void => {
+    this.#pendingSameDocumentNavigation = true;
+  };
+
+  #attachFrameNavigatedWithinDocumentListener(): void {
+    this.#detachFrameNavigatedWithinDocumentListener();
+    this.#frameNavigatedWithinDocumentTarget = this.pptrPage.mainFrame();
+    this.#frameNavigatedWithinDocumentTarget.on(
+      FrameEvent.FrameNavigatedWithinDocument,
+      this.#onFrameNavigatedWithinDocument,
+    );
+  }
+
+  #detachFrameNavigatedWithinDocumentListener(): void {
+    if (this.#frameNavigatedWithinDocumentTarget) {
+      this.#frameNavigatedWithinDocumentTarget.off(
+        FrameEvent.FrameNavigatedWithinDocument,
+        this.#onFrameNavigatedWithinDocument,
+      );
+      this.#frameNavigatedWithinDocumentTarget = undefined;
+    }
+  }
+
+  protected splitAfterNavigation(): void {
     // Add the latest navigation first
     this.storage.unshift([]);
     this.storage.splice(this.maxNavigationSaved);
@@ -154,6 +265,8 @@ export class PageCollector<T> {
 export class ConsoleCollector extends PageCollector<
   ConsoleMessage | Error | DevTools.AggregatedIssue | UncaughtError
 > {
+  static readonly MAX_MESSAGES_PER_NAVIGATION = 10_000;
+
   #subscriber?: PageEventSubscriber;
 
   constructor(
@@ -163,8 +276,12 @@ export class ConsoleCollector extends PageCollector<
         item: ConsoleMessage | Error | DevTools.AggregatedIssue | UncaughtError,
       ) => void,
     ) => ListenerMap<PageEvents>,
+    {
+      maxResourcesPerNavigation = ConsoleCollector.MAX_MESSAGES_PER_NAVIGATION,
+      maxNavigationSaved,
+    }: PageCollectorOptions = {},
   ) {
-    super(page, listeners);
+    super(page, listeners, {maxResourcesPerNavigation, maxNavigationSaved});
     this.#subscriber = new PageEventSubscriber(this.pptrPage);
     this.#subscriber.subscribe();
   }
@@ -181,18 +298,14 @@ class PageEventSubscriber {
   #seenKeys = new Set<string>();
   #seenIssues = new Set<DevTools.AggregatedIssue>();
   #page: Page;
-  #session: CDPSession;
-  #targetId: string;
+  #pendingSameDocumentNavigation = false;
+  #frameNavigatedWithinDocumentTarget?: Frame;
 
   constructor(page: Page) {
     this.#page = page;
-    // @ts-expect-error use existing CDP client (internal Puppeteer API).
-    this.#session = this.#page._client() as CDPSession;
-    // @ts-expect-error use internal Puppeteer API to get target ID
-    this.#targetId = this.#session.target()._targetId;
   }
 
-  #resetIssueAggregator() {
+  #resetIssueAggregator(): void {
     this.#issueManager = new FakeIssuesManager();
     if (this.#issueAggregator) {
       this.#issueAggregator.removeEventListener(
@@ -207,19 +320,21 @@ class PageEventSubscriber {
     );
   }
 
-  subscribe() {
+  subscribe(): void {
     this.#resetIssueAggregator();
     this.#page.on('framenavigated', this.#onFrameNavigated);
     this.#page.on('issue', this.#onIssueAdded);
-    this.#session.on('Runtime.exceptionThrown', this.#onExceptionThrown);
+    this.#page.on('exception', this.#onException);
+    this.#attachFrameNavigatedWithinDocumentListener();
   }
 
-  unsubscribe() {
+  unsubscribe(): void {
     this.#seenKeys.clear();
     this.#seenIssues.clear();
+    this.#detachFrameNavigatedWithinDocumentListener();
     this.#page.off('framenavigated', this.#onFrameNavigated);
     this.#page.off('issue', this.#onIssueAdded);
-    this.#session.off('Runtime.exceptionThrown', this.#onExceptionThrown);
+    this.#page.off('exception', this.#onException);
     if (this.#issueAggregator) {
       this.#issueAggregator.removeEventListener(
         DevTools.IssueAggregatorEvents.AGGREGATED_ISSUE_UPDATED,
@@ -230,7 +345,7 @@ class PageEventSubscriber {
 
   #onAggregatedIssue = (
     event: DevTools.Common.EventTarget.EventTargetEvent<DevTools.AggregatedIssue>,
-  ) => {
+  ): void => {
     if (this.#seenIssues.has(event.data)) {
       return;
     }
@@ -238,17 +353,33 @@ class PageEventSubscriber {
     this.#page.emit('devtoolsAggregatedIssue', event.data);
   };
 
-  #onExceptionThrown = (event: Protocol.Runtime.ExceptionThrownEvent) => {
-    this.#page.emit(
-      'uncaughtError',
-      new UncaughtError(event.exceptionDetails, this.#targetId),
+  #onException = (exception: RemoteException): void => {
+    // Read at event time: prerender activation swaps the page session.
+    // @ts-expect-error use existing CDP client (internal Puppeteer API).
+    const pageSession: CDPSession = this.#page._client();
+    const error = UncaughtError.fromException(
+      exception,
+      // @ts-expect-error use internal Puppeteer API to get target ID
+      pageSession.target()._targetId,
+      pageSession,
     );
+    if (error) {
+      this.#page.emit('uncaughtError', error);
+    }
   };
 
   // On navigation, we reset issue aggregation.
-  #onFrameNavigated = (frame: Frame) => {
+  #onFrameNavigated = (frame: Frame): void => {
     // Only split the storage on main frame navigation
     if (frame !== frame.page().mainFrame()) {
+      return;
+    }
+    // Re-attach the listener to the current main frame: a cross-document
+    // navigation may have replaced the frame object, so the reference
+    // captured at construction time would be stale.
+    this.#attachFrameNavigatedWithinDocumentListener();
+    if (this.#pendingSameDocumentNavigation) {
+      this.#pendingSameDocumentNavigation = false;
       return;
     }
     this.#seenKeys.clear();
@@ -256,9 +387,35 @@ class PageEventSubscriber {
     this.#resetIssueAggregator();
   };
 
-  #onIssueAdded = (inspectorIssue: Issue) => {
+  // Puppeteer emits this right before the page-level navigation event for
+  // same-document (SPA) navigations, which lets `framenavigated` skip the
+  // issue aggregation reset for those navigations.
+  #onFrameNavigatedWithinDocument = (): void => {
+    this.#pendingSameDocumentNavigation = true;
+  };
+
+  #attachFrameNavigatedWithinDocumentListener(): void {
+    this.#detachFrameNavigatedWithinDocumentListener();
+    this.#frameNavigatedWithinDocumentTarget = this.#page.mainFrame();
+    this.#frameNavigatedWithinDocumentTarget.on(
+      FrameEvent.FrameNavigatedWithinDocument,
+      this.#onFrameNavigatedWithinDocument,
+    );
+  }
+
+  #detachFrameNavigatedWithinDocumentListener(): void {
+    if (this.#frameNavigatedWithinDocumentTarget) {
+      this.#frameNavigatedWithinDocumentTarget.off(
+        FrameEvent.FrameNavigatedWithinDocument,
+        this.#onFrameNavigatedWithinDocument,
+      );
+      this.#frameNavigatedWithinDocumentTarget = undefined;
+    }
+  }
+
+  #onIssueAdded = (inspectorIssue: Issue): void => {
     try {
-      // @ts-expect-error The types are missmatched but they
+      // @ts-expect-error The types are mismatched but they
       // are coming from CDP
       if (!DevTools.isIssueCodeSupported(inspectorIssue.code)) {
         return;
@@ -269,7 +426,7 @@ class PageEventSubscriber {
         inspectorIssue,
       )[0];
       if (!issue) {
-        logger?.('No issue mapping for for the issue: ', inspectorIssue.code);
+        logger?.('No issue mapping for the issue: ', inspectorIssue.code);
         return;
       }
 
@@ -295,37 +452,55 @@ class PageEventSubscriber {
 export class NetworkCollector extends PageCollector<HTTPRequest> {
   static readonly MAX_REQUESTS_PER_NAVIGATION = 1_000;
 
+  /** The navigation request that started the latest navigation, if any. */
+  #navigationRequest?: HTTPRequest;
+
   constructor(
     page: Page,
-    maxRequestsPerNavigation = NetworkCollector.MAX_REQUESTS_PER_NAVIGATION,
+    {
+      maxResourcesPerNavigation = NetworkCollector.MAX_REQUESTS_PER_NAVIGATION,
+      maxNavigationSaved,
+    }: PageCollectorOptions = {},
     listeners: (
       collector: (item: HTTPRequest) => void,
     ) => ListenerMap<PageEvents> = collect => {
       return {
         request: req => {
+          // With the debugger `createTargetUniverse()` starts, initiator stacks
+          // carry up to 32 async parents, which no tool reads.
+          const stack = req.initiator()?.stack;
+          if (stack) {
+            delete stack.parent;
+          }
           collect(req);
         },
       } as ListenerMap;
     },
   ) {
-    super(page, listeners, maxRequestsPerNavigation);
+    super(page, listeners, {maxResourcesPerNavigation, maxNavigationSaved});
   }
-  override splitAfterNavigation() {
+  override splitAfterNavigation(): void {
     const requests = this.storage[0];
 
+    // A navigation without a request, such as a back/forward cache restore or
+    // about:blank, must not claim the request of the previous navigation.
     const lastRequestIdx = requests.findLastIndex(request => {
-      return request.frame() === this.pptrPage.mainFrame()
-        ? request.isNavigationRequest()
-        : false;
+      return (
+        request !== this.#navigationRequest &&
+        request.frame() === this.pptrPage.mainFrame() &&
+        request.isNavigationRequest()
+      );
     });
 
     // Keep all requests since the last navigation request including that
     // navigation request itself.
     // Keep the reference
     if (lastRequestIdx !== -1) {
+      this.#navigationRequest = requests[lastRequestIdx];
       const fromCurrentNavigation = requests.splice(lastRequestIdx);
       this.storage.unshift(fromCurrentNavigation);
     } else {
+      this.#navigationRequest = undefined;
       this.storage.unshift([]);
     }
     this.storage.splice(this.maxNavigationSaved);

@@ -3,7 +3,7 @@
  * Copyright 2025 Google LLC
  * SPDX-License-Identifier: Apache-2.0
  */
-import { DevTools } from '../third_party/index.js';
+import { DevTools, } from '../third_party/browser.js';
 import { McpHostBindingAdapter } from './McpHostBindingAdapter.js';
 /**
  * A mock implementation of an issues manager that only implements the methods
@@ -19,6 +19,11 @@ export function overrideDevToolsGlobals({ loadResource, }) {
     DevTools.Host.InspectorFrontendHost.installInspectorFrontendHost(new McpHostBindingAdapter(loadResource));
     // DevTools CDP errors can get noisy.
     DevTools.ProtocolClient.InspectorBackend.test.suppressRequestErrors = true;
+    const noopAgentCommand = () => {
+        return Promise.resolve({
+            getError: () => undefined,
+        });
+    };
     // Stub out Network emulation commands on the DevTools Agent prototype globally.
     // This prevents the DevTools Frontend from ever resetting/clearing Puppeteer's
     // active network blocking/throttling rules during target setup or session lifetime.
@@ -36,41 +41,37 @@ export function overrideDevToolsGlobals({ loadResource, }) {
             enumerable: true,
         });
         Object.defineProperty(networkAgentPrototype, 'invoke_overrideNetworkState', {
-            value: () => {
-                return Promise.resolve({
-                    getError: () => undefined,
-                });
-            },
+            value: noopAgentCommand,
             writable: true,
             configurable: true,
             enumerable: true,
         });
         Object.defineProperty(networkAgentPrototype, 'invoke_enable', {
-            value: () => {
-                return Promise.resolve({
-                    getError: () => undefined,
-                });
-            },
+            value: noopAgentCommand,
             writable: true,
             configurable: true,
             enumerable: true,
         });
         Object.defineProperty(networkAgentPrototype, 'invoke_disable', {
-            value: () => {
-                return Promise.resolve({
-                    getError: () => undefined,
-                });
-            },
+            value: noopAgentCommand,
             writable: true,
             configurable: true,
             enumerable: true,
         });
         Object.defineProperty(networkAgentPrototype, 'invoke_setBlockedURLs', {
-            value: () => {
-                return Promise.resolve({
-                    getError: () => undefined,
-                });
-            },
+            value: noopAgentCommand,
+            writable: true,
+            configurable: true,
+            enumerable: true,
+        });
+    }
+    // Puppeteer already collects issues from its own Audits subscription. Avoid
+    // enabling the DevTools Frontend's redundant subscription, which can replay
+    // a large retained issue backlog and delay unrelated page work.
+    const auditsAgentPrototype = DevTools.ProtocolClient.InspectorBackend.inspectorBackend.agentPrototypes.get('Audits');
+    if (auditsAgentPrototype) {
+        Object.defineProperty(auditsAgentPrototype, 'invoke_enable', {
+            value: noopAgentCommand,
             writable: true,
             configurable: true,
             enumerable: true,
@@ -91,7 +92,7 @@ export function overrideDevToolsGlobals({ loadResource, }) {
             .resolve('../third_party/devtools-formatter-worker.js'),
     });
 }
-export async function createTargetUniverse(session) {
+export async function createTargetUniverse(session, options) {
     const settingStorage = new DevTools.Common.Settings.SettingsStorage({});
     const universe = new DevTools.Foundation.Universe.Universe({
         settingsCreationOptions: {
@@ -105,11 +106,16 @@ export async function createTargetUniverse(session) {
         inspectorFrontendHost: DevTools.Host.InspectorFrontendHost.InspectorFrontendHostInstance,
         supportsEmulation: false,
     });
+    const sourceMaps = options?.sourceMaps ?? true;
+    const jsSourceMapsSetting = universe.settings.resolve(DevTools.SDKSettings.jsSourceMapsEnabledSettingDescriptor);
+    jsSourceMapsSetting.set(sourceMaps);
+    const cssSourceMapsSetting = universe.settings.resolve(DevTools.SDKSettings.cssSourceMapsEnabledSettingDescriptor);
+    cssSourceMapsSetting.set(sourceMaps);
     const setting = universe.settings.resolve(DevTools.SourceMapManager.lazyLoadingSettingDescriptor);
     setting.set(true);
     const skipAllPausesSetting = universe.settings.resolve(DevTools.skipAllPausesSettingDescriptor);
     skipAllPausesSetting.set(true);
-    // @ts-expect-error devtools-frontend has diffrent types.
+    // @ts-expect-error devtools-frontend has different types.
     const connection = new DevTools.PuppeteerDevToolsConnection(session);
     const targetManager = universe.context.get(DevTools.TargetManager);
     targetManager.observeModels(DevTools.NetworkManager.NetworkManager, DISABLE_NETWORK);
@@ -130,6 +136,35 @@ const DISABLE_NETWORK = {
     },
 };
 /**
+ * Builds a stack trace from raw CDP call frames, without source maps. Used for
+ * targets that have no DevTools universe, such as extension service workers.
+ */
+export function createRawStackTrace(rawStackTrace) {
+    const toFrames = (callFrames) => callFrames.map(frame => ({
+        url: frame.url,
+        name: frame.functionName || undefined,
+        line: frame.lineNumber,
+        column: frame.columnNumber,
+    }));
+    const asyncFragments = [];
+    for (let asyncStack = rawStackTrace.parent; asyncStack; asyncStack = asyncStack.parent) {
+        asyncFragments.push({
+            description: asyncStack.description ?? '',
+            frames: toFrames(asyncStack.callFrames),
+        });
+    }
+    return {
+        syncFragment: { frames: toFrames(rawStackTrace.callFrames) },
+        asyncFragments,
+    };
+}
+/**
+ * Maximum number of `cause` links resolved for one error. A page can create a
+ * cyclic chain (`error.cause = error`), and CDP returns a new object id on
+ * every lookup of the same object, so a cycle cannot be detected by id.
+ */
+const MAX_CAUSE_DEPTH = 10;
+/**
  * Constructed from Runtime.ExceptionDetails of an uncaught error.
  *
  * TODO: Also construct from a RemoteObject of subtype 'error'.
@@ -146,15 +181,18 @@ export class SymbolizedError {
         this.cause = cause;
     }
     static async fromDetails(opts) {
+        return await SymbolizedError.#fromDetails(opts, 0);
+    }
+    static async #fromDetails(opts, causeDepth) {
         const message = SymbolizedError.#getMessage(opts.details);
-        if (!opts.includeStackAndCause || !opts.devTools) {
+        if (!opts.includeStackAndCause || (!opts.devTools && !opts.session)) {
             return new SymbolizedError(message, opts.resolvedStackTraceForTesting, opts.resolvedCauseForTesting);
         }
         let stackTrace;
         if (opts.resolvedStackTraceForTesting) {
             stackTrace = opts.resolvedStackTraceForTesting;
         }
-        else if (opts.details.stackTrace) {
+        else if (opts.devTools && opts.details.stackTrace) {
             try {
                 stackTrace = await createStackTrace(opts.devTools, opts.details.stackTrace, opts.targetId);
             }
@@ -162,21 +200,25 @@ export class SymbolizedError {
                 // ignore
             }
         }
+        else if (opts.details.stackTrace) {
+            stackTrace = createRawStackTrace(opts.details.stackTrace);
+        }
         // TODO: Turn opts.details.exception into a JSHandle and retrieve the 'cause' property.
         //       If its an Error, recursively create a SymbolizedError.
         let cause;
         if (opts.resolvedCauseForTesting) {
             cause = opts.resolvedCauseForTesting;
         }
-        else if (opts.details.exception) {
+        else if (opts.details.exception && causeDepth < MAX_CAUSE_DEPTH) {
             try {
-                const causeRemoteObj = await SymbolizedError.#lookupCause(opts.devTools, opts.details.exception, opts.targetId);
+                const causeRemoteObj = await SymbolizedError.#lookupCause(opts.devTools, opts.details.exception, opts.targetId, opts.session);
                 if (causeRemoteObj) {
-                    cause = await SymbolizedError.fromError({
+                    cause = await SymbolizedError.#fromError({
                         devTools: opts.devTools,
                         error: causeRemoteObj,
                         targetId: opts.targetId,
-                    });
+                        session: opts.session,
+                    }, causeDepth + 1);
                 }
             }
             catch {
@@ -186,14 +228,18 @@ export class SymbolizedError {
         return new SymbolizedError(message, stackTrace, cause);
     }
     static async fromError(opts) {
-        const details = await SymbolizedError.#getExceptionDetails(opts.devTools, opts.error, opts.targetId);
+        return await SymbolizedError.#fromError(opts, 0);
+    }
+    static async #fromError(opts, causeDepth) {
+        const details = await SymbolizedError.#getExceptionDetails(opts.devTools, opts.error, opts.targetId, opts.session);
         if (details) {
-            return SymbolizedError.fromDetails({
+            return await SymbolizedError.#fromDetails({
                 details,
                 devTools: opts.devTools,
                 targetId: opts.targetId,
+                session: opts.session,
                 includeStackAndCause: true,
-            });
+            }, causeDepth);
         }
         return new SymbolizedError(SymbolizedError.#getMessageFromException(opts.error));
     }
@@ -201,18 +247,41 @@ export class SymbolizedError {
         // For Runtime.exceptionThrown with a present exception object, `details.text` will be "Uncaught" and
         // we have to manually parse out the error text from the exception description.
         // In the case of Runtime.getExceptionDetails, `details.text` has the Error.message.
-        if (details.text === 'Uncaught' && details.exception) {
-            return ('Uncaught ' +
+        // Unhandled promise rejections work the same way, with
+        // "Uncaught (in promise)" as `details.text` and the rejection reason as
+        // the exception.
+        if ((details.text === 'Uncaught' ||
+            details.text === 'Uncaught (in promise)') &&
+            details.exception) {
+            return (details.text +
+                ' ' +
                 SymbolizedError.#getMessageFromException(details.exception));
         }
         return details.text;
     }
     static #getMessageFromException(error) {
-        const messageWithRest = error.description?.split('\n    at ', 2) ?? [];
+        if (error.description === undefined) {
+            // Primitive values, e.g. `Promise.reject('reason')`, have no description.
+            if (error.unserializableValue !== undefined) {
+                return error.unserializableValue;
+            }
+            return error.value === undefined ? '' : String(error.value);
+        }
+        const messageWithRest = error.description.split('\n    at ', 2);
         return messageWithRest[0] ?? '';
     }
-    static async #getExceptionDetails(devTools, error, targetId) {
-        if (!devTools || (error.type !== 'object' && error.subtype !== 'error')) {
+    static async #getExceptionDetails(devTools, error, targetId, session) {
+        if (error.type !== 'object' && error.subtype !== 'error') {
+            return null;
+        }
+        if (session) {
+            if (!error.objectId) {
+                return null;
+            }
+            const { exceptionDetails } = await session.send('Runtime.getExceptionDetails', { errorObjectId: error.objectId });
+            return exceptionDetails ?? null;
+        }
+        if (!devTools) {
             return null;
         }
         const targetManager = devTools.universe.context.get(DevTools.TargetManager);
@@ -222,8 +291,20 @@ export class SymbolizedError {
         const model = target.model(DevTools.RuntimeModel);
         return ((await model.getExceptionDetails(error.objectId)) ?? null);
     }
-    static async #lookupCause(devTools, error, targetId) {
-        if (!devTools || (error.type !== 'object' && error.subtype !== 'error')) {
+    static async #lookupCause(devTools, error, targetId, session) {
+        if (error.type !== 'object' && error.subtype !== 'error') {
+            return null;
+        }
+        if (session) {
+            if (!error.objectId) {
+                return null;
+            }
+            const { result } = await session.send('Runtime.getProperties', {
+                objectId: error.objectId,
+            });
+            return result.find(prop => prop.name === 'cause')?.value ?? null;
+        }
+        if (!devTools) {
             return null;
         }
         const targetManager = devTools.universe.context.get(DevTools.TargetManager);
@@ -246,7 +327,7 @@ export async function createStackTraceForConsoleMessage(devTools, consoleMessage
     const message = consoleMessage;
     const rawStackTrace = message._rawStackTrace();
     if (rawStackTrace) {
-        return createStackTrace(devTools, rawStackTrace, message._targetId());
+        return await createStackTrace(devTools, rawStackTrace, message._targetId());
     }
     return undefined;
 }
@@ -261,22 +342,79 @@ export async function createStackTrace(devTools, rawStackTrace, targetId) {
     // work in the MCP case, so we'll collect all script IDs upfront and wait for any pending source map
     // loads before creating the stack trace. We might also have to wait for Debugger.ScriptParsed events if
     // the stack trace is created particularly early.
-    const scriptIds = new Set();
+    const scriptUrls = new Map();
     for (const frame of rawStackTrace.callFrames) {
-        scriptIds.add(frame.scriptId);
+        scriptUrls.set(frame.scriptId, frame.url);
     }
     for (let asyncStack = rawStackTrace.parent; asyncStack; asyncStack = asyncStack.parent) {
         for (const frame of asyncStack.callFrames) {
-            scriptIds.add(frame.scriptId);
+            scriptUrls.set(frame.scriptId, frame.url);
         }
     }
     const signal = AbortSignal.timeout(1_000);
-    await Promise.all([...scriptIds].map(id => waitForScript(model, id, signal)
-        .then(script => model.sourceMapManager().sourceMapForClientPromise(script))
-        .catch()));
+    const scripts = await Promise.all([...scriptUrls].map(async ([scriptId, url]) => {
+        try {
+            const script = await waitForScript(model, scriptId, signal);
+            // V8 leaves data: URLs out of stack frames.
+            const scriptUrl = script.sourceURL.startsWith('data:')
+                ? ''
+                : script.sourceURL;
+            // Script ids restart in a new renderer process, so after a
+            // cross-process navigation the id can belong to another script.
+            return scriptUrl === url ? script : undefined;
+        }
+        catch {
+            // The script is gone, e.g. after a navigation.
+            return undefined;
+        }
+    }));
+    const knownScripts = scripts.filter(script => script !== undefined);
+    await waitForSourceMaps(model, knownScripts, signal);
+    const knownScriptIds = new Set(knownScripts.map(script => script.scriptId));
     const binding = devTools.universe.context.get(DevTools.DebuggerWorkspaceBinding);
     // DevTools uses branded types for ScriptId and others. Casting the puppeteer protocol type to the DevTools protocol type is safe.
-    return binding.createStackTraceFromProtocolRuntime(rawStackTrace, target);
+    return await binding.createStackTraceFromProtocolRuntime(withUnknownScriptsRaw(rawStackTrace, knownScriptIds), target);
+}
+/**
+ * Copies `stackTrace` and gives the frames of scripts that are not in
+ * `knownScriptIds` the script id 0, which V8 never assigns, so DevTools
+ * resolves them neither by id nor by URL and keeps their raw location.
+ */
+function withUnknownScriptsRaw(stackTrace, knownScriptIds) {
+    const copy = {
+        ...stackTrace,
+        callFrames: stackTrace.callFrames.map(frame => knownScriptIds.has(frame.scriptId) ? frame : { ...frame, scriptId: '0' }),
+    };
+    if (stackTrace.parent) {
+        copy.parent = withUnknownScriptsRaw(stackTrace.parent, knownScriptIds);
+    }
+    return copy;
+}
+/**
+ * Waits for the source maps of `scripts` to load, so that their original
+ * sources are in the workspace. Scripts without a source map are skipped.
+ * Non-trivial pages have hundreds of source maps, so the wait ends when
+ * `signal` aborts; loads still pending then continue in the background and
+ * resolve later.
+ */
+export async function waitForSourceMaps(model, scripts, signal) {
+    const manager = model.sourceMapManager();
+    const aborted = new Promise(resolve => {
+        if (signal.aborted) {
+            resolve();
+            return;
+        }
+        signal.addEventListener('abort', () => resolve(), { once: true });
+    });
+    await Promise.all([...scripts].map(script => {
+        if (!script.sourceMapURL) {
+            return undefined;
+        }
+        return Promise.race([
+            manager.sourceMapForClientPromise(script).then(() => undefined),
+            aborted,
+        ]);
+    }));
 }
 // Waits indefinitely for the script so pair it with Promise.race.
 async function waitForScript(model, scriptId, signal) {

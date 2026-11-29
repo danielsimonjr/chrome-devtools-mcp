@@ -5,7 +5,7 @@
  */
 
 import assert from 'node:assert';
-import {spawn} from 'node:child_process';
+import childProcess, {spawn} from 'node:child_process';
 import {once} from 'node:events';
 import fs from 'node:fs';
 import os from 'node:os';
@@ -13,8 +13,11 @@ import path from 'node:path';
 import process from 'node:process';
 import {afterEach, beforeEach, describe, it} from 'node:test';
 
+import sinon from 'sinon';
+
 import type {ParsedArguments} from '../../src/config/mcp-options.js';
 import {
+  DAEMON_SCRIPT_PATH,
   serializeArgs,
   assertValidSessionId,
   getSocketPath,
@@ -25,6 +28,7 @@ import {
   IS_WINDOWS,
 } from '../../src/daemon/utils.js';
 import type {YargsOptions} from '../../src/third_party/index.js';
+import {createTempDir} from '../utils.js';
 
 const APP_NAME = 'chrome-devtools-mcp';
 const SESSION_ID = 'aabbccdd-1122-3344-5566-77889900aabb';
@@ -119,6 +123,21 @@ describe('serializeArgs', () => {
     } as unknown as ParsedArguments;
     const result = serializeArgs(options, argv);
     assert.deepStrictEqual(result, ['--foo=string', '--bar=42']);
+  });
+
+  it('should serialize object values as JSON', () => {
+    const options: Record<string, YargsOptions> = {wsHeaders: {}};
+    const argv = {
+      wsHeaders: {
+        Authorization: 'Bearer token',
+      },
+      _: [],
+      $0: 'test',
+    } as unknown as ParsedArguments;
+    const result = serializeArgs(options, argv);
+    assert.deepStrictEqual(result, [
+      '--ws-headers={"Authorization":"Bearer token"}',
+    ]);
   });
 
   it('should convert camelCase keys to kebab-case', () => {
@@ -222,15 +241,17 @@ describe('getSocketPath', () => {
   });
 
   it(
-    'falls back to a /tmp socket with the uid when XDG_RUNTIME_DIR is unset',
+    'falls back to the private runtime directory when XDG_RUNTIME_DIR is unset',
     {skip: IS_WINDOWS},
     () => {
       delete process.env['XDG_RUNTIME_DIR'];
-      const uid = os.userInfo().uid;
-      assert.strictEqual(getSocketPath(''), `/tmp/${APP_NAME}-${uid}.sock`);
+      assert.strictEqual(
+        getSocketPath(''),
+        path.join(getRuntimeHome(''), 'server.sock'),
+      );
       assert.strictEqual(
         getSocketPath(SESSION_ID),
-        `/tmp/${APP_NAME}-${SESSION_ID}-${uid}.sock`,
+        path.join(getRuntimeHome(SESSION_ID), 'server.sock'),
       );
     },
   );
@@ -274,14 +295,9 @@ describe('getPidFilePath', () => {
 
 describe('daemon pid handling', () => {
   let savedXdgRuntimeDir: string | undefined;
-  let tempDir: string;
 
   beforeEach(() => {
     savedXdgRuntimeDir = process.env['XDG_RUNTIME_DIR'];
-    // Point XDG_RUNTIME_DIR at a temp dir so the pid file paths used by
-    // getDaemonPid/isDaemonRunning are isolated from any real daemon.
-    tempDir = fs.mkdtempSync(path.join(os.tmpdir(), 'cdm-daemon-utils-test-'));
-    process.env['XDG_RUNTIME_DIR'] = tempDir;
   });
 
   afterEach(() => {
@@ -290,7 +306,6 @@ describe('daemon pid handling', () => {
     } else {
       process.env['XDG_RUNTIME_DIR'] = savedXdgRuntimeDir;
     }
-    fs.rmSync(tempDir, {recursive: true, force: true});
   });
 
   function writePidFile(sessionId: string, contents: string): void {
@@ -301,20 +316,28 @@ describe('daemon pid handling', () => {
 
   describe('getDaemonPid', () => {
     it('returns null when no pid file exists', () => {
+      using tempDir = createTempDir('cdm-daemon-utils-test-');
+      process.env['XDG_RUNTIME_DIR'] = tempDir.path;
       assert.strictEqual(getDaemonPid(SESSION_ID), null);
     });
 
     it('reads the pid from the pid file, ignoring whitespace', () => {
+      using tempDir = createTempDir('cdm-daemon-utils-test-');
+      process.env['XDG_RUNTIME_DIR'] = tempDir.path;
       writePidFile(SESSION_ID, '12345\n');
       assert.strictEqual(getDaemonPid(SESSION_ID), 12345);
     });
 
     it('is scoped per session id', () => {
+      using tempDir = createTempDir('cdm-daemon-utils-test-');
+      process.env['XDG_RUNTIME_DIR'] = tempDir.path;
       writePidFile(SESSION_ID, '12345\n');
       assert.strictEqual(getDaemonPid('00000000-0000'), null);
     });
 
     it('returns null for empty or non-numeric pid files', () => {
+      using tempDir = createTempDir('cdm-daemon-utils-test-');
+      process.env['XDG_RUNTIME_DIR'] = tempDir.path;
       writePidFile(SESSION_ID, '');
       assert.strictEqual(getDaemonPid(SESSION_ID), null);
       writePidFile(SESSION_ID, 'not-a-pid');
@@ -322,6 +345,8 @@ describe('daemon pid handling', () => {
     });
 
     it('parses the leading integer of malformed contents', () => {
+      using tempDir = createTempDir('cdm-daemon-utils-test-');
+      process.env['XDG_RUNTIME_DIR'] = tempDir.path;
       // Documents current parseInt-based behavior.
       writePidFile(SESSION_ID, '123abc');
       assert.strictEqual(getDaemonPid(SESSION_ID), 123);
@@ -329,16 +354,203 @@ describe('daemon pid handling', () => {
   });
 
   describe('isDaemonRunning', () => {
+    for (const scenario of [
+      {
+        name: 'recognizes a daemon after EPERM',
+        code: 'EPERM',
+        identity: 'daemon',
+        expected: true,
+        pid: 1234567891,
+      },
+      {
+        name: 'rejects an unrelated process after EPERM',
+        code: 'EPERM',
+        identity: 'unrelated',
+        expected: false,
+        pid: 1234567893,
+      },
+      {
+        name: 'preserves liveness when EPERM prevents inspection',
+        code: 'EPERM',
+        identity: 'unavailable',
+        expected: true,
+        pid: 1234567894,
+      },
+    ]) {
+      it(scenario.name, () => {
+        using tempDir = createTempDir('cdm-permission-test-');
+        process.env['XDG_RUNTIME_DIR'] = tempDir.path;
+        writePidFile(SESSION_ID, `${scenario.pid}\n`);
+        sinon
+          .stub(fs, 'existsSync')
+          .callThrough()
+          .withArgs('/proc')
+          .returns(false);
+        const inspection = sinon.stub(childProcess, 'execFileSync');
+        if (scenario.identity === 'unavailable') {
+          inspection.throws(new Error('process inspection denied'));
+        } else {
+          inspection.returns(
+            scenario.identity === 'daemon'
+              ? `${process.execPath} ${DAEMON_SCRIPT_PATH}`
+              : `${process.execPath} unrelated.js`,
+          );
+        }
+        const probe = sinon.stub(process, 'kill');
+        probe
+          .withArgs(scenario.pid, 0)
+          .throws(
+            Object.assign(new Error('probe denied'), {code: scenario.code}),
+          );
+        assert.strictEqual(isDaemonRunning(SESSION_ID), scenario.expected);
+        sinon.assert.calledOnceWithExactly(probe, scenario.pid, 0);
+        if (IS_WINDOWS) {
+          sinon.assert.calledOnceWithExactly(
+            inspection,
+            'powershell.exe',
+            [
+              '-NoProfile',
+              '-NonInteractive',
+              '-Command',
+              '(Get-CimInstance Win32_Process -Filter ' +
+                `"ProcessId = ${scenario.pid}").CommandLine`,
+            ],
+            {
+              encoding: 'utf-8',
+              stdio: ['ignore', 'pipe', 'ignore'],
+              windowsHide: true,
+            },
+          );
+        } else {
+          sinon.assert.calledOnceWithExactly(
+            inspection,
+            'ps',
+            ['-p', String(scenario.pid), '-o', 'command='],
+            {encoding: 'utf-8', stdio: ['ignore', 'pipe', 'ignore']},
+          );
+        }
+      });
+    }
+
     it('returns false when no pid file exists', () => {
+      using tempDir = createTempDir('cdm-daemon-utils-test-');
+      process.env['XDG_RUNTIME_DIR'] = tempDir.path;
       assert.strictEqual(isDaemonRunning(SESSION_ID), false);
     });
 
-    it('returns true when the pid file points to a live process', () => {
+    it('returns true when the pid file points to a live daemon process', () => {
+      using tempDir = createTempDir('cdm-daemon-utils-test-');
+      process.env['XDG_RUNTIME_DIR'] = tempDir.path;
+      const child = spawn(
+        process.execPath,
+        ['-e', 'setInterval(() => {}, 1000)', DAEMON_SCRIPT_PATH],
+        {stdio: 'ignore'},
+      );
+      child.unref();
+      assert.ok(child.pid);
+      try {
+        writePidFile(SESSION_ID, `${child.pid}\n`);
+        assert.strictEqual(isDaemonRunning(SESSION_ID), true);
+      } finally {
+        child.kill();
+      }
+    });
+
+    it('caches the verified process identity across repeated checks', async () => {
+      using tempDir = createTempDir('cdm-daemon-utils-test-');
+      process.env['XDG_RUNTIME_DIR'] = tempDir.path;
+      const child = spawn(
+        process.execPath,
+        ['-e', 'setInterval(() => {}, 1000)', DAEMON_SCRIPT_PATH],
+        {stdio: 'ignore'},
+      );
+      assert.ok(child.pid);
+      try {
+        writePidFile(SESSION_ID, `${child.pid}\n`);
+        assert.strictEqual(isDaemonRunning(SESSION_ID), true);
+
+        const readFileSyncSpy = sinon.spy(fs, 'readFileSync');
+        const execFileSyncSpy = sinon.spy(childProcess, 'execFileSync');
+
+        assert.strictEqual(isDaemonRunning(SESSION_ID), true);
+        sinon.assert.calledOnceWithExactly(
+          readFileSyncSpy,
+          getPidFilePath(SESSION_ID),
+          sinon.match('utf-8'),
+        );
+        sinon.assert.notCalled(execFileSyncSpy);
+
+        child.kill();
+        await once(child, 'exit');
+        assert.strictEqual(isDaemonRunning(SESSION_ID), false);
+      } finally {
+        child.kill();
+        child.unref();
+      }
+    });
+
+    it('returns false when the pid file points to an unrelated live process', () => {
+      using tempDir = createTempDir('cdm-daemon-utils-test-');
+      process.env['XDG_RUNTIME_DIR'] = tempDir.path;
       writePidFile(SESSION_ID, `${process.pid}\n`);
-      assert.strictEqual(isDaemonRunning(SESSION_ID), true);
+      assert.strictEqual(isDaemonRunning(SESSION_ID), false);
+    });
+
+    it('falls back to true when command line lookup throws for a live process', () => {
+      using tempDir = createTempDir('cdm-daemon-utils-test-');
+      process.env['XDG_RUNTIME_DIR'] = tempDir.path;
+      const child = spawn(
+        process.execPath,
+        ['-e', 'setInterval(() => {}, 1000)'],
+        {stdio: 'ignore'},
+      );
+      child.unref();
+      assert.ok(child.pid);
+      try {
+        writePidFile(SESSION_ID, `${child.pid}\n`);
+        sinon
+          .stub(fs, 'existsSync')
+          .callThrough()
+          .withArgs('/proc')
+          .returns(false);
+        sinon
+          .stub(childProcess, 'execFileSync')
+          .throws(new Error('lookup failed'));
+
+        assert.strictEqual(isDaemonRunning(SESSION_ID), true);
+      } finally {
+        child.kill();
+      }
+    });
+
+    it('falls back to true when command line lookup returns an empty string for a live process', () => {
+      using tempDir = createTempDir('cdm-daemon-utils-test-');
+      process.env['XDG_RUNTIME_DIR'] = tempDir.path;
+      const child = spawn(
+        process.execPath,
+        ['-e', 'setInterval(() => {}, 1000)'],
+        {stdio: 'ignore'},
+      );
+      child.unref();
+      assert.ok(child.pid);
+      try {
+        writePidFile(SESSION_ID, `${child.pid}\n`);
+        sinon
+          .stub(fs, 'existsSync')
+          .callThrough()
+          .withArgs('/proc')
+          .returns(false);
+        sinon.stub(childProcess, 'execFileSync').returns('\r\n');
+
+        assert.strictEqual(isDaemonRunning(SESSION_ID), true);
+      } finally {
+        child.kill();
+      }
     });
 
     it('returns false when the pid file points to a dead process', async () => {
+      using tempDir = createTempDir('cdm-daemon-utils-test-');
+      process.env['XDG_RUNTIME_DIR'] = tempDir.path;
       const child = spawn(process.execPath, ['--version'], {stdio: 'ignore'});
       await once(child, 'exit');
       assert.ok(child.pid);
@@ -350,6 +562,8 @@ describe('daemon pid handling', () => {
     });
 
     it('returns false when the pid file contains 0', () => {
+      using tempDir = createTempDir('cdm-daemon-utils-test-');
+      process.env['XDG_RUNTIME_DIR'] = tempDir.path;
       // Important: signaling pid 0 would target the whole process group, so
       // isDaemonRunning must not treat it as a live daemon.
       writePidFile(SESSION_ID, '0');
@@ -357,6 +571,8 @@ describe('daemon pid handling', () => {
     });
 
     it('returns false for non-numeric pid files', () => {
+      using tempDir = createTempDir('cdm-daemon-utils-test-');
+      process.env['XDG_RUNTIME_DIR'] = tempDir.path;
       writePidFile(SESSION_ID, 'garbage');
       assert.strictEqual(isDaemonRunning(SESSION_ID), false);
     });

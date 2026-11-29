@@ -261,11 +261,20 @@ const validKeys = new Set([
     'VolumeDown',
     'VolumeUp',
 ]);
-function throwIfInvalidKey(key) {
-    if (validKeys.has(key)) {
+/**
+ * Whether the string is a single valid key name (no `+` combinations).
+ */
+export function isValidKey(key) {
+    return validKeys.has(key);
+}
+function invalidKeyMessage(key) {
+    return `${key} is invalid. Valid keys are: ${Array.from(validKeys.values()).join(',')}.`;
+}
+export function throwIfInvalidKey(key) {
+    if (isValidKey(key)) {
         return key;
     }
-    throw new Error(`${key} is invalid. Valid keys are: ${Array.from(validKeys.values()).join(',')}.`);
+    throw new Error(invalidKeyMessage(key));
 }
 /**
  * Returns the primary key, followed by modifiers in original order.
@@ -286,12 +295,13 @@ export function parseKey(keyInput) {
     if (key) {
         result.push(throwIfInvalidKey(key));
     }
-    if (result.length === 0) {
+    const primaryKey = result.at(-1);
+    if (primaryKey === undefined) {
         throw new Error(`Key ${keyInput} could not be parsed.`);
     }
     if (new Set(result).size !== result.length) {
         throw new Error(`Key ${keyInput} contains duplicate keys.`);
     }
-    return [result.at(-1), ...result.slice(0, -1)];
+    return [primaryKey, ...result.slice(0, -1)];
 }
 //# sourceMappingURL=keyboard.js.map

@@ -4,6 +4,9 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+// The light bundle that the server loads at startup: MCP SDK, zod, ajv and
+// small modules. Puppeteer and DevTools frontend code belong in browser.ts,
+// which loadBrowser() loads on first use.
 import 'core-js/modules/es.promise.with-resolvers.js';
 import 'core-js/modules/es.set.union.v2.js';
 import 'core-js/proposals/iterator-helpers.js';
@@ -11,54 +14,56 @@ import 'core-js/proposals/iterator-helpers.js';
 import type {Flags, OutputMode, Result, RunnerResult} from 'lighthouse';
 import type {Page} from 'puppeteer-core';
 
+import type * as BrowserBundle from './browser.js';
+import type * as LighthouseBundle from './lighthouse-devtools-mcp-bundle.js';
+import * as zod from './zod.js';
+
 export type {Flags, Result, RunnerResult, OutputMode};
 
-export type {Options as YargsOptions} from 'yargs';
-export {default as yargs} from 'yargs';
-export {hideBin} from 'yargs/helpers';
-export {default as semver} from 'semver';
-export {McpServer} from '@modelcontextprotocol/sdk/server/mcp.js';
-export {type ShapeOutput} from '@modelcontextprotocol/sdk/server/zod-compat.js';
-export {StdioServerTransport} from '@modelcontextprotocol/sdk/server/stdio.js';
-export {StdioClientTransport} from '@modelcontextprotocol/sdk/client/stdio.js';
-export {Client} from '@modelcontextprotocol/sdk/client/index.js';
+export type {YargsOptions, InferredOptionTypes} from './cli.js';
+export {yargs, hideBin, semver, PipeTransport} from './cli.js';
+export {
+  McpServer,
+  ProtocolError,
+  ProtocolErrorCode,
+  type RegisteredTool,
+} from '@modelcontextprotocol/server';
+export {
+  StdioServerTransport,
+  serveStdio,
+} from '@modelcontextprotocol/server/stdio';
+export type {Transport} from '@modelcontextprotocol/server';
 export {
   type CallToolResult,
-  SetLevelRequestSchema,
   type ImageContent,
   type TextContent,
+  type Tool,
   type Root,
+} from '@modelcontextprotocol/server';
+export {
+  SetLevelRequestSchema,
   ListRootsRequestSchema,
   RootsListChangedNotificationSchema,
   ListRootsResultSchema,
-} from '@modelcontextprotocol/sdk/types.js';
-export {z as zod} from 'zod';
+} from '@modelcontextprotocol/core';
+export {zod};
+export type ShapeOutput<T extends zod.ZodRawShape> = zod.output<
+  zod.ZodObject<T>
+>;
+
 export {default as ajv} from 'ajv';
-export {
-  Locator,
-  PredefinedNetworkConditions,
-  KnownDevices,
-  CDPSessionEvent,
-} from 'puppeteer-core';
-export {default as puppeteer} from 'puppeteer-core';
-export type * from 'puppeteer-core';
-export {PipeTransport} from 'puppeteer-core/internal/node/PipeTransport.js';
-export type {CdpPage} from 'puppeteer-core/internal/cdp/Page.js';
-export type {CdpWebWorker} from 'puppeteer-core/internal/cdp/WebWorker.js';
-export type {Realm} from 'puppeteer-core/internal/api/Realm.js';
 export type {JSONSchema7, JSONSchema7Definition} from 'json-schema';
-export {Mutex} from 'puppeteer-core/internal/util/Mutex.js';
 export {
   DisposableStack,
   AsyncDisposableStack,
   SuppressedError,
 } from 'puppeteer-core/internal/util/disposable.js';
-export {
-  resolveDefaultUserDataDir,
-  detectBrowserPlatform,
-  Browser as BrowserEnum,
-  type ChromeReleaseChannel as BrowsersChromeReleaseChannel,
-} from '@puppeteer/browsers';
+export {Mutex} from 'puppeteer-core/internal/util/Mutex.js';
+export {PredefinedNetworkConditions} from 'puppeteer-core/internal/cdp/PredefinedNetworkConditions.js';
+// eslint-disable-next-line no-restricted-imports
+export * as StringUtilities from '../../third_party/devtools-frontend/front_end/core/platform/StringUtilities.js';
+// eslint-disable-next-line no-restricted-imports
+export * as Debouncer from '../../third_party/devtools-frontend/front_end/core/common/Debouncer.js';
 export async function getToonEncode(): Promise<(val: unknown) => string> {
   const {encode} = await import('@toon-format/toon');
   return encode;
@@ -68,24 +73,49 @@ export async function getGcfEncode(): Promise<(val: unknown) => string> {
   return encodeGeneric;
 }
 
-import {
-  snapshot as snapshotImpl,
-  navigation as navigationImpl,
-  generateReport as generateReportImpl,
-} from './lighthouse-devtools-mcp-bundle.js';
+let browserBundle: Promise<typeof BrowserBundle> | undefined;
 
-export const snapshot = snapshotImpl as (
+/**
+ * Loads the Puppeteer and DevTools bundle on first use, so that modules which
+ * only need it inside tool handlers can be imported without it.
+ */
+export function loadBrowser(): Promise<typeof BrowserBundle> {
+  browserBundle ??= import('./browser.js');
+  return browserBundle;
+}
+
+let lighthouseBundle: Promise<typeof LighthouseBundle> | undefined;
+
+/**
+ * Loads the Lighthouse bundle on first use. The bundle is large and only the
+ * Lighthouse tool uses it, so a static import slows down every process start.
+ */
+function loadLighthouse(): Promise<typeof LighthouseBundle> {
+  lighthouseBundle ??= import('./lighthouse-devtools-mcp-bundle.js');
+  return lighthouseBundle;
+}
+
+export async function lighthouseSnapshot(
   page: Page,
   options: {flags?: Flags},
-) => Promise<RunnerResult>;
-export const navigation = navigationImpl as (
+): Promise<RunnerResult | undefined> {
+  const {snapshot} = await loadLighthouse();
+  return await snapshot(page, options);
+}
+
+export async function lighthouseNavigation(
   page: Page,
   url: string,
   options: {flags?: Flags},
-) => Promise<RunnerResult>;
-export const generateReport = generateReportImpl as (
-  lhr: Result,
-  format: string,
-) => string;
+): Promise<RunnerResult | undefined> {
+  const {navigation} = await loadLighthouse();
+  return await navigation(page, url, options);
+}
 
-export * as DevTools from '../../third_party/devtools-frontend/mcp/mcp.js';
+export async function generateReport(
+  lhr: Result,
+  format: OutputMode,
+): Promise<string> {
+  const lighthouse = await loadLighthouse();
+  return lighthouse.generateReport(lhr, format);
+}

@@ -6,17 +6,20 @@
 
 import zlib from 'node:zlib';
 
-import {zod, DevTools} from '../third_party/index.js';
+import type {ParsedArguments} from '../config/mcp-options.js';
+import {loadBrowser, zod} from '../third_party/index.js';
 import type {InsightName, TraceResult} from '../processors/PerformanceTrace.js';
-import {
-  parseRawTraceBuffer,
-  traceResultIsSuccess,
-} from '../processors/PerformanceTrace.js';
 import {logger} from '../utils/logger.js';
+import {NetworkOverridesFormatter} from '../formatters/NetworkOverridesFormatter.js';
 
 import {ToolCategory} from './categories.js';
-import type {Context, Response, ContextPage} from './ToolDefinition.js';
-import {definePageTool} from './ToolDefinition.js';
+import {
+  definePageTool,
+  type Context,
+  type Response,
+  type ContextPage,
+  type PageToolFactory,
+} from './ToolDefinition.js';
 
 const filePathSchema = zod
   .string()
@@ -25,7 +28,7 @@ const filePathSchema = zod
     'The absolute file path, or a file path relative to the current working directory, to save the raw trace data. For example, trace.json.gz (compressed) or trace.json (uncompressed).',
   );
 
-export const startTrace = definePageTool({
+export const startTrace: PageToolFactory = definePageTool(() => ({
   name: 'performance_start_trace',
   description: `Start a performance trace on the target webpage. Use to find frontend performance issues, Core Web Vitals (LCP, INP, CLS), and improve page load speed.`,
   annotations: {
@@ -45,9 +48,16 @@ export const startTrace = definePageTool({
       .describe(
         'Determines if the trace recording should be automatically stopped.',
       ),
+    ignoreCache: zod
+      .boolean()
+      .optional()
+      .describe(
+        'Whether to bypass the HTTP cache when reloading the page, to measure a cold page load. Only applies if reload is true. Active network mocks always disable the page HTTP cache.',
+      ),
     filePath: filePathSchema,
   },
   blockedByDialog: true,
+  concurrency: 'exclusive',
   verifyFilesSchema: {
     filePath: true,
   },
@@ -58,9 +68,14 @@ export const startTrace = definePageTool({
       );
       return;
     }
-    context.setIsRunningPerformanceTrace(true);
-
     const page = request.page;
+    const networkOverrides = page.listNetworkMocks();
+    const {warning} = new NetworkOverridesFormatter(networkOverrides).toJSON();
+    if (warning) {
+      response.appendResponseLine(warning);
+    }
+    page.setIsRunningPerformanceTrace(true);
+
     const pageUrlForTracing = page.pptrPage.url();
 
     try {
@@ -72,6 +87,7 @@ export const startTrace = definePageTool({
         });
       }
 
+      const {DevTools} = await loadBrowser();
       const categories = [
         '-*',
         ...DevTools.TracingDefaultCategories,
@@ -81,12 +97,26 @@ export const startTrace = definePageTool({
       ];
       await page.pptrPage.tracing.start({
         categories,
+        bufferSize: 1200 * 1000,
       });
 
       if (request.params.reload) {
-        await page.pptrPage.goto(pageUrlForTracing, {
-          waitUntil: ['load'],
-        });
+        const ignoreCache =
+          request.params.ignoreCache === true && networkOverrides.length === 0;
+        if (ignoreCache) {
+          // Disable the HTTP cache so that the main document and all
+          // subresources are fetched from the network, like a hard reload.
+          await page.pptrPage.setCacheEnabled(false);
+        }
+        try {
+          await page.pptrPage.goto(pageUrlForTracing, {
+            waitUntil: ['load'],
+          });
+        } finally {
+          if (ignoreCache) {
+            await page.pptrPage.setCacheEnabled(true);
+          }
+        }
       }
 
       if (request.params.autoStop) {
@@ -115,43 +145,70 @@ export const startTrace = definePageTool({
         } catch {
           // Tracing may not have started yet; ignore.
         }
-        context.setIsRunningPerformanceTrace(false);
+        page.setIsRunningPerformanceTrace(false);
       }
       throw error;
     }
   },
-});
+}));
 
-export const stopTrace = definePageTool({
-  name: 'performance_stop_trace',
-  description:
-    'Stop the active performance trace recording on the target webpage.',
-  annotations: {
-    category: ToolCategory.PERFORMANCE,
-    readOnlyHint: false,
-  },
-  schema: {
-    filePath: filePathSchema,
-  },
-  blockedByDialog: true,
-  verifyFilesSchema: {
-    filePath: true,
-  },
-  handler: async (request, response, context) => {
-    if (!context.isRunningPerformanceTrace()) {
-      return;
-    }
-    const page = request.page;
-    await stopTracingAndAppendOutput(
-      page,
-      response,
-      context,
-      request.params.filePath,
-    );
-  },
-});
+export const stopTrace: PageToolFactory = definePageTool(
+  (args: ParsedArguments) => ({
+    name: 'performance_stop_trace',
+    description:
+      'Stop the active performance trace recording on the target webpage.',
+    annotations: {
+      category: ToolCategory.PERFORMANCE,
+      readOnlyHint: false,
+    },
+    schema: {
+      filePath: filePathSchema,
+    },
+    blockedByDialog: true,
+    concurrency: 'exclusive',
+    verifyFilesSchema: {
+      filePath: true,
+    },
+    handler: async (request, response, context) => {
+      if (!context.isRunningPerformanceTrace()) {
+        response.appendResponseLine(
+          'Error: no active performance trace recording to stop.',
+        );
+        return;
+      }
+      const page = request.page;
+      if (!page.isRunningPerformanceTrace()) {
+        const tracedPage = context
+          .getPages()
+          .find(p => p.isRunningPerformanceTrace());
+        const pageHint = tracedPage ? ` on page ${tracedPage.id}` : '';
+        const actionHint = tracedPage
+          ? args.pageIdRouting
+            ? `Pass pageId: ${tracedPage.id} to performance_stop_trace to stop it.`
+            : `Select page ${tracedPage.id} with select_page first, then call performance_stop_trace.`
+          : 'Select the page that started the trace and try again.';
+        response.appendResponseLine(
+          `Error: the active performance trace is running${pageHint}, not on page ${page.id}. ${actionHint}`,
+        );
+        return;
+      }
+      const {warning} = new NetworkOverridesFormatter(
+        page.listNetworkMocks(),
+      ).toJSON();
+      if (warning) {
+        response.appendResponseLine(warning);
+      }
+      await stopTracingAndAppendOutput(
+        page,
+        response,
+        context,
+        request.params.filePath,
+      );
+    },
+  }),
+);
 
-export const analyzeInsight = definePageTool({
+export const analyzeInsight: PageToolFactory = definePageTool(() => ({
   name: 'performance_analyze_insight',
   description:
     'Provides more detailed information on a specific Performance Insight of an insight set that was highlighted in the results of a trace recording.',
@@ -172,6 +229,7 @@ export const analyzeInsight = definePageTool({
       ),
   },
   blockedByDialog: false,
+  concurrency: 'exclusive',
   verifyFilesSchema: {},
   handler: async (request, response, context) => {
     const lastRecording = context.recordedTraces().at(-1);
@@ -188,7 +246,7 @@ export const analyzeInsight = definePageTool({
       request.params.insightName as InsightName,
     );
   },
-});
+}));
 
 async function stopTracingAndAppendOutput(
   page: ContextPage,
@@ -220,6 +278,8 @@ async function stopTracingAndAppendOutput(
         `The raw trace data was saved to ${file.filename}.`,
       );
     }
+    const {parseRawTraceBuffer, traceResultIsSuccess} =
+      await import('../processors/PerformanceTrace.js');
     const result = await parseRawTraceBuffer(traceEventsBuffer, {
       cpuThrottling: page.cpuThrottlingRate,
       networkThrottling: page.networkConditions ?? undefined,
@@ -237,13 +297,14 @@ async function stopTracingAndAppendOutput(
       );
     }
   } finally {
-    context.setIsRunningPerformanceTrace(false);
+    page.setIsRunningPerformanceTrace(false);
   }
 }
 
 /** We tell CrUXManager to fetch data so it's available when DevTools.PerformanceTraceFormatter is invoked */
 async function populateCruxData(result: TraceResult): Promise<void> {
   logger?.('populateCruxData called');
+  const {DevTools} = await loadBrowser();
   const cruxManager = DevTools.CrUXManager.CrUXManager.instance();
   // go/jtfbx. Yes, we're aware this API key is public. ;)
   cruxManager.setEndpointForTesting(

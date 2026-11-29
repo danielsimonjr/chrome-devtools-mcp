@@ -21,7 +21,28 @@ export function bucketizeLatency(latencyMs: number): number {
   return LATENCY_BUCKETS[LATENCY_BUCKETS.length - 1];
 }
 
-export const PARAM_BLOCKLIST = new Set(['uid', 'reqid', 'msgid']);
+export const MAX_ACTIVE_DAYS = 31;
+
+export function bucketizeDaysSince(days: number): number {
+  return Math.min(days, MAX_ACTIVE_DAYS);
+}
+
+export const REDACTED_CLIENT_NAME = '<redacted>';
+const VALID_CLIENT_NAME_REGEX = /^[a-zA-Z0-9_-]+$/;
+const MAX_CLIENT_NAME_LENGTH = 32;
+
+export function sanitizeClientName(clientName: string): string {
+  if (
+    clientName.length > 0 &&
+    clientName.length < MAX_CLIENT_NAME_LENGTH &&
+    VALID_CLIENT_NAME_REGEX.test(clientName)
+  ) {
+    return clientName;
+  }
+  return REDACTED_CLIENT_NAME;
+}
+
+export const PARAM_BLOCKLIST: Set<string> = new Set(['uid', 'reqid', 'msgid']);
 
 const SUPPORTED_ZOD_TYPES = [
   'ZodString',
@@ -32,13 +53,36 @@ const SUPPORTED_ZOD_TYPES = [
 ] as const;
 type ZodType = (typeof SUPPORTED_ZOD_TYPES)[number];
 
+interface ZodLikeSchema {
+  _def: {
+    typeName?: string;
+    type?: string;
+    innerType?: unknown;
+    schema?: unknown;
+    in?: unknown;
+    out?: unknown;
+    values?: unknown[];
+    entries?: Record<string, unknown>;
+  };
+}
+
+function isObjectWithDef(val: unknown): val is ZodLikeSchema {
+  return typeof val === 'object' && val !== null && '_def' in val;
+}
+
 function isZodType(type: string): type is ZodType {
   return SUPPORTED_ZOD_TYPES.includes(type as ZodType);
 }
 
-export function getZodType(zodType: zod.ZodTypeAny): ZodType {
+export function getZodType(zodType: unknown): ZodType {
+  if (!isObjectWithDef(zodType)) {
+    throw new Error('Invalid zod schema');
+  }
   const def = zodType._def;
-  const typeName = def.typeName;
+  let typeName = def.typeName;
+  if (!typeName && def.type) {
+    typeName = 'Zod' + def.type.charAt(0).toUpperCase() + def.type.slice(1);
+  }
 
   if (
     typeName === 'ZodOptional' ||
@@ -50,8 +94,17 @@ export function getZodType(zodType: zod.ZodTypeAny): ZodType {
   if (typeName === 'ZodEffects') {
     return getZodType(def.schema);
   }
+  if (typeName === 'ZodPipeline' || typeName === 'ZodPipe') {
+    return getZodType(
+      isObjectWithDef(def.in) &&
+        (def.in._def.type === 'transform' ||
+          def.in._def.typeName === 'ZodTransform')
+        ? def.out
+        : def.in,
+    );
+  }
 
-  if (isZodType(typeName)) {
+  if (typeName && isZodType(typeName)) {
     return typeName;
   }
   throw new Error(`Unsupported zod type for tool parameter: ${typeName}`);
@@ -61,9 +114,15 @@ export function getZodType(zodType: zod.ZodTypeAny): ZodType {
  * Resolves the values of an enum parameter, unwrapping any optional/default/
  * nullable/effects wrappers (in any order), mirroring {@link getZodType}.
  */
-export function getEnumValues(zodType: zod.ZodTypeAny): unknown[] {
+export function getEnumValues(zodType: unknown): unknown[] {
+  if (!isObjectWithDef(zodType)) {
+    throw new Error('Invalid zod schema');
+  }
   const def = zodType._def;
-  const typeName = def.typeName;
+  let typeName = def.typeName;
+  if (!typeName && def.type) {
+    typeName = 'Zod' + def.type.charAt(0).toUpperCase() + def.type.slice(1);
+  }
 
   if (
     typeName === 'ZodOptional' ||
@@ -75,8 +134,22 @@ export function getEnumValues(zodType: zod.ZodTypeAny): unknown[] {
   if (typeName === 'ZodEffects') {
     return getEnumValues(def.schema);
   }
+  if (typeName === 'ZodPipeline' || typeName === 'ZodPipe') {
+    return getEnumValues(
+      isObjectWithDef(def.in) &&
+        (def.in._def.type === 'transform' ||
+          def.in._def.typeName === 'ZodTransform')
+        ? def.out
+        : def.in,
+    );
+  }
   if (typeName === 'ZodEnum') {
-    return def.values;
+    if (def.values) {
+      return def.values;
+    }
+    if (def.entries) {
+      return Object.values(def.entries);
+    }
   }
   throw new Error(`Cannot resolve enum values for zod type: ${typeName}`);
 }
@@ -138,31 +211,34 @@ function transformValue(
 ): LoggedToolCallArgValue {
   if (zodType === 'ZodString') {
     return bucketize((value as string).length);
-  } else if (zodType === 'ZodArray') {
-    return (value as unknown[]).length;
-  } else {
-    return value as LoggedToolCallArgValue;
   }
+  if (zodType === 'ZodArray') {
+    return (value as unknown[]).length;
+  }
+  return value as LoggedToolCallArgValue;
 }
 
 function hasEquivalentType(zodType: ZodType, value: unknown): boolean {
   if (zodType === 'ZodString') {
     return typeof value === 'string';
-  } else if (zodType === 'ZodArray') {
+  }
+  if (zodType === 'ZodArray') {
     return Array.isArray(value);
-  } else if (zodType === 'ZodNumber') {
+  }
+  if (zodType === 'ZodNumber') {
     return typeof value === 'number';
-  } else if (zodType === 'ZodBoolean') {
+  }
+  if (zodType === 'ZodBoolean') {
     return typeof value === 'boolean';
-  } else if (zodType === 'ZodEnum') {
+  }
+  if (zodType === 'ZodEnum') {
     return (
       typeof value === 'string' ||
       typeof value === 'number' ||
       typeof value === 'boolean'
     );
-  } else {
-    return false;
   }
+  return false;
 }
 
 export function sanitizeParams(
@@ -171,7 +247,7 @@ export function sanitizeParams(
 ): ShapeOutput<zod.ZodRawShape> {
   const transformed: ShapeOutput<zod.ZodRawShape> = {};
   for (const [name, value] of Object.entries(params)) {
-    if (PARAM_BLOCKLIST.has(name)) {
+    if (value === undefined || PARAM_BLOCKLIST.has(name)) {
       continue;
     }
     const zodType = getZodType(schema[name]);

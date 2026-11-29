@@ -5,26 +5,17 @@
  */
 
 import assert from 'node:assert';
-import {mkdtemp, readFile, rm, writeFile} from 'node:fs/promises';
-import {tmpdir} from 'node:os';
+import {readFile, writeFile} from 'node:fs/promises';
 import {join} from 'node:path';
-import {afterEach, beforeEach, describe, it} from 'node:test';
+import {describe, it} from 'node:test';
+
+import sinon from 'sinon';
 
 import {NetworkFormatter} from '../../src/formatters/NetworkFormatter.js';
-import type {HTTPRequest} from '../../src/third_party/index.js';
-import {getMockRequest, getMockResponse} from '../utils.js';
+import type {HTTPRequest} from '../../src/third_party/browser.js';
+import {createTempDir, getMockRequest, getMockResponse} from '../utils.js';
 
 describe('NetworkFormatter', () => {
-  let tmpDir: string;
-
-  beforeEach(async () => {
-    tmpDir = await mkdtemp(join(tmpdir(), 'network-formatter-test-'));
-  });
-
-  afterEach(async () => {
-    await rm(tmpDir, {recursive: true, force: true});
-  });
-
   describe('toString', () => {
     it('works', async () => {
       const request = getMockRequest();
@@ -34,7 +25,7 @@ describe('NetworkFormatter', () => {
         redactNetworkHeaders: false,
       });
 
-      assert.equal(
+      assert.strictEqual(
         formatter.toString(),
         'reqid=1 GET http://example.com [pending]',
       );
@@ -47,7 +38,7 @@ describe('NetworkFormatter', () => {
         redactNetworkHeaders: false,
       });
 
-      assert.equal(
+      assert.strictEqual(
         formatter.toString(),
         'reqid=1 POST http://example.com [pending]',
       );
@@ -61,7 +52,7 @@ describe('NetworkFormatter', () => {
         redactNetworkHeaders: false,
       });
 
-      assert.equal(
+      assert.strictEqual(
         formatter.toString(),
         'reqid=1 GET http://example.com [200]',
       );
@@ -77,7 +68,7 @@ describe('NetworkFormatter', () => {
         redactNetworkHeaders: false,
       });
 
-      assert.equal(
+      assert.strictEqual(
         formatter.toString(),
         'reqid=1 GET http://example.com [199]',
       );
@@ -93,7 +84,7 @@ describe('NetworkFormatter', () => {
         redactNetworkHeaders: false,
       });
 
-      assert.equal(
+      assert.strictEqual(
         formatter.toString(),
         'reqid=1 GET http://example.com [300]',
       );
@@ -112,7 +103,7 @@ describe('NetworkFormatter', () => {
         redactNetworkHeaders: false,
       });
 
-      assert.equal(
+      assert.strictEqual(
         formatter.toString(),
         'reqid=1 GET http://example.com [Error in Network]',
       );
@@ -127,10 +118,72 @@ describe('NetworkFormatter', () => {
         redactNetworkHeaders: false,
       });
 
-      assert.equal(
+      assert.strictEqual(
         formatter.toString(),
         'reqid=1 GET http://example.com [pending] [selected in the DevTools Network panel]',
       );
+    });
+
+    it('truncates long urls', async () => {
+      const longUrl = `http://example.com/${'a'.repeat(500)}`;
+      const request = getMockRequest({url: longUrl});
+      const formatter = await NetworkFormatter.from(request, {
+        requestId: 1,
+        saveFile: async () => ({filename: ''}),
+        redactNetworkHeaders: false,
+      });
+
+      assert.strictEqual(
+        formatter.toString(),
+        `reqid=1 GET ${longUrl.substring(0, 255)}... <truncated> [pending]`,
+      );
+      // The structured data keeps the full URL.
+      assert.strictEqual(formatter.toJSON().url, longUrl);
+    });
+
+    it('does not split a surrogate pair when truncating a url', async () => {
+      // 254 characters, then an emoji straddling the 255 code unit mark.
+      const prefix = `http://example.com/${'a'.repeat(235)}`;
+      const url = `${prefix}\u{1F600}${'b'.repeat(20)}`;
+      const request = getMockRequest({url});
+      const formatter = await NetworkFormatter.from(request, {
+        requestId: 1,
+        saveFile: async () => ({filename: ''}),
+        redactNetworkHeaders: false,
+      });
+
+      assert.strictEqual(
+        formatter.toString(),
+        `reqid=1 GET ${prefix}... <truncated> [pending]`,
+      );
+    });
+
+    it('truncates data: urls', async () => {
+      const dataUrl = `data:image/png;base64,${'A'.repeat(5000)}`;
+      const request = getMockRequest({url: dataUrl});
+      const formatter = await NetworkFormatter.from(request, {
+        requestId: 1,
+        saveFile: async () => ({filename: ''}),
+        redactNetworkHeaders: false,
+      });
+
+      assert.strictEqual(
+        formatter.toString(),
+        `reqid=1 GET ${dataUrl.substring(0, 255)}... <truncated> [pending]`,
+      );
+    });
+
+    it('does not truncate urls within the size limit', async () => {
+      // Exactly at the 150 character limit.
+      const url = `http://example.com/${'a'.repeat(131)}`;
+      const request = getMockRequest({url});
+      const formatter = await NetworkFormatter.from(request, {
+        requestId: 1,
+        saveFile: async () => ({filename: ''}),
+        redactNetworkHeaders: false,
+      });
+
+      assert.strictEqual(formatter.toString(), `reqid=1 GET ${url} [pending]`);
     });
   });
 
@@ -208,8 +261,9 @@ describe('NetworkFormatter', () => {
         fetchPostData: async () => undefined,
       } as unknown as HTTPRequest;
 
-      const reqPath = join(tmpDir, 'test_req_' + Date.now());
-      const resPath = join(tmpDir, 'test_res_' + Date.now());
+      using tmpDir = createTempDir('network-formatter-test-');
+      const reqPath = join(tmpDir.path, 'test_req_' + Date.now());
+      const resPath = join(tmpDir.path, 'test_res_' + Date.now());
 
       const formatter = await NetworkFormatter.from(request, {
         fetchData: true,
@@ -234,6 +288,38 @@ describe('NetworkFormatter', () => {
       assert.strictEqual(json.responseBody, undefined);
     });
 
+    it('should save binary request bodies byte for byte', async () => {
+      const bytes = new Uint8Array([0, 159, 146, 150, 255, 10, 13]);
+      const request = {
+        method: () => 'POST',
+        url: () => 'http://example.com',
+        headers: () => ({}),
+        hasPostData: () => true,
+        postData: () => new TextDecoder().decode(bytes),
+        content: async () => bytes,
+        response: () => null,
+        failure: () => null,
+        redirectChain: () => [],
+        fetchPostData: async () => undefined,
+      } as unknown as HTTPRequest;
+
+      using tmpDir = createTempDir('network-formatter-test-');
+      const reqPath = join(tmpDir.path, 'binary_req');
+      let saved: Uint8Array | undefined;
+      await NetworkFormatter.from(request, {
+        fetchData: true,
+        requestFilePath: reqPath,
+        saveFile: async (data, filename) => {
+          saved = data;
+          return {filename};
+        },
+        redactNetworkHeaders: false,
+      });
+
+      assert.ok(saved);
+      assert.deepStrictEqual([...saved], [...bytes]);
+    });
+
     it('should not truncate large bodies when saving to file', async () => {
       const largeBody = 'a'.repeat(10005);
       const request = {
@@ -252,8 +338,9 @@ describe('NetworkFormatter', () => {
         fetchPostData: async () => undefined,
       } as unknown as HTTPRequest;
 
-      const reqPath = join(tmpDir, 'test_req_large_' + Date.now());
-      const resPath = join(tmpDir, 'test_res_large_' + Date.now());
+      using tmpDir = createTempDir('network-formatter-test-');
+      const reqPath = join(tmpDir.path, 'test_req_large_' + Date.now());
+      const resPath = join(tmpDir.path, 'test_res_large_' + Date.now());
 
       await NetworkFormatter.from(request, {
         fetchData: true,
@@ -338,6 +425,44 @@ describe('NetworkFormatter', () => {
         `redirect chain order differs between text and JSON`,
       );
     });
+    it('lists only earlier hops in the redirect chain of each hop', async () => {
+      // Puppeteer gives every hop of a redirect the same chain array.
+      const chain: HTTPRequest[] = [];
+      const first = getMockRequest({
+        url: 'http://example.com/first',
+        redirectChain: chain,
+      });
+      const second = getMockRequest({
+        url: 'http://example.com/second',
+        redirectChain: chain,
+      });
+      const final = getMockRequest({
+        url: 'http://example.com/final',
+        redirectChain: chain,
+      });
+      chain.push(first, second);
+
+      const chainOf = async (request: HTTPRequest) => {
+        const formatter = await NetworkFormatter.from(request, {
+          requestId: 1,
+          saveFile: async () => ({filename: ''}),
+          redactNetworkHeaders: false,
+        });
+        return (formatter.toJSONDetailed().redirectChain ?? []).map(
+          entry => entry.url,
+        );
+      };
+
+      assert.deepStrictEqual(await chainOf(first), []);
+      assert.deepStrictEqual(await chainOf(second), [
+        'http://example.com/first',
+      ]);
+      assert.deepStrictEqual(await chainOf(final), [
+        'http://example.com/second',
+        'http://example.com/first',
+      ]);
+    });
+
     it('shows saved to file message in toStringDetailed', async () => {
       const request = {
         method: () => 'POST',
@@ -355,8 +480,9 @@ describe('NetworkFormatter', () => {
         fetchPostData: async () => undefined,
       } as unknown as HTTPRequest;
 
-      const reqPath = join(tmpDir, 'req.txt');
-      const resPath = join(tmpDir, 'res.txt');
+      using tmpDir = createTempDir('network-formatter-test-');
+      const reqPath = join(tmpDir.path, 'req.txt');
+      const resPath = join(tmpDir.path, 'res.txt');
 
       const formatter = await NetworkFormatter.from(request, {
         fetchData: true,
@@ -372,6 +498,67 @@ describe('NetworkFormatter', () => {
       const result = formatter.toStringDetailed();
       assert.ok(result.includes(`Saved to ${reqPath}.`));
       assert.ok(result.includes(`Saved to ${resPath}.`));
+    });
+
+    it('stops waiting for a response body that never finishes loading', async () => {
+      const request = {
+        method: () => 'GET',
+        url: () => 'http://example.com',
+        headers: () => ({}),
+        hasPostData: () => false,
+        response: () => ({
+          status: () => 500,
+          headers: () => ({}),
+          buffer: () => new Promise<Buffer>(() => {}),
+        }),
+        failure: () => null,
+        redirectChain: () => [],
+      } as unknown as HTTPRequest;
+
+      const formatter = await NetworkFormatter.from(request, {
+        fetchData: true,
+        responseBodyTimeout: 10,
+        redactNetworkHeaders: false,
+      });
+
+      assert.strictEqual(
+        formatter.toJSONDetailed().responseBody,
+        '<Response body not available: the response did not finish loading within 10 ms>',
+      );
+    });
+
+    it('does not save a response body that never finishes loading', async () => {
+      const request = {
+        method: () => 'GET',
+        url: () => 'http://example.com',
+        headers: () => ({}),
+        hasPostData: () => false,
+        response: () => ({
+          status: () => 500,
+          headers: () => ({}),
+          buffer: () => new Promise<Buffer>(() => {}),
+        }),
+        failure: () => null,
+        redirectChain: () => [],
+      } as unknown as HTTPRequest;
+      const resPath = '/tmp/never-written';
+      const saveFile = sinon.stub().resolves({filename: resPath});
+
+      const formatter = await NetworkFormatter.from(request, {
+        fetchData: true,
+        responseFilePath: resPath,
+        responseBodyTimeout: 10,
+        saveFile,
+        redactNetworkHeaders: false,
+      });
+
+      const json = formatter.toJSONDetailed();
+      sinon.assert.notCalled(saveFile);
+      assert.strictEqual(json.responseBodyFilePath, undefined);
+      assert.strictEqual(
+        json.responseBody,
+        '<Response body not available: the response did not finish loading within 10 ms>',
+      );
     });
 
     it('handles missing bodies with filepath', async () => {
@@ -395,8 +582,9 @@ describe('NetworkFormatter', () => {
         },
       } as unknown as HTTPRequest;
 
-      const reqPath = join(tmpDir, 'req_missing.txt');
-      const resPath = join(tmpDir, 'res_missing.txt');
+      using tmpDir = createTempDir('network-formatter-test-');
+      const reqPath = join(tmpDir.path, 'req_missing.txt');
+      const resPath = join(tmpDir.path, 'res_missing.txt');
 
       const formatter = await NetworkFormatter.from(request, {
         fetchData: true,
@@ -414,6 +602,57 @@ describe('NetworkFormatter', () => {
         result.includes(
           `### Response Body\n<Response body not available anymore>`,
         ),
+      );
+    });
+
+    it('throws error when responseFilePath saveFile fails rather than reporting body unavailable', async () => {
+      const request = {
+        method: () => 'GET',
+        url: () => 'http://example.com/data',
+        headers: () => ({}),
+        hasPostData: () => false,
+        postData: () => undefined,
+        response: () => ({
+          status: () => 200,
+          headers: () => ({}),
+          buffer: async () => Buffer.from('response body data'),
+        }),
+        failure: () => null,
+        redirectChain: () => [],
+        fetchPostData: async () => undefined,
+      } as unknown as HTTPRequest;
+
+      await assert.rejects(async () => {
+        await NetworkFormatter.from(request, {
+          fetchData: true,
+          responseFilePath: '/unwritable/dir/blocked',
+          saveFile: async () => {
+            throw new Error(
+              'EACCES: permission denied, open /unwritable/dir/blocked.network-response',
+            );
+          },
+          redactNetworkHeaders: false,
+        });
+      }, /EACCES: permission denied/);
+    });
+
+    it('handles missing response body when inline', async () => {
+      const response = getMockResponse();
+      response.buffer = () => Promise.reject(new Error('Evicted'));
+      const request = getMockRequest({response});
+
+      const formatter = await NetworkFormatter.from(request, {
+        requestId: 1,
+        fetchData: true,
+        saveFile: async () => ({filename: ''}),
+        redactNetworkHeaders: false,
+      });
+
+      const result = formatter.toStringDetailed();
+      assert.ok(result.includes(`### Response Body\n<not available anymore>`));
+      assert.strictEqual(
+        formatter.toJSONDetailed().responseBody,
+        '<not available anymore>',
       );
     });
   });
@@ -522,8 +761,9 @@ describe('NetworkFormatter', () => {
         fetchPostData: async () => undefined,
       } as unknown as HTTPRequest;
 
-      const reqPath = join(tmpDir, 'req_json.txt');
-      const resPath = join(tmpDir, 'res_json.txt');
+      using tmpDir = createTempDir('network-formatter-test-');
+      const reqPath = join(tmpDir.path, 'req_json.txt');
+      const resPath = join(tmpDir.path, 'res_json.txt');
 
       const formatter = await NetworkFormatter.from(request, {
         fetchData: true,

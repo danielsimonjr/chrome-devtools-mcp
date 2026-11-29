@@ -9,21 +9,24 @@ import {describe, it} from 'node:test';
 
 import sinon from 'sinon';
 
+import type {ParsedArguments} from '../../src/config/mcp-options.js';
 import type {McpContext} from '../../src/McpContext.js';
 import type {McpResponse} from '../../src/McpResponse.js';
 import {TextSnapshot} from '../../src/TextSnapshot.js';
+import {zod} from '../../src/third_party/index.js';
 import {
   executeThirdPartyDeveloperTool,
   listThirdPartyDeveloperTools,
 } from '../../src/tools/thirdPartyDeveloper.js';
-import type {ToolGroups} from '../../src/tools/thirdPartyDeveloper.js';
-import {withMcpContext} from '../utils.js';
+import {jsonObjectTransform} from '../../src/tools/ToolDefinition.js';
+import {createHandlerMocks} from '../mocks.js';
+import {getTextContent, withMcpContext} from '../utils.js';
 
 describe('thirdPartyDeveloperTools', () => {
   describe('list_3p_developer_tools', () => {
     it('lists tools', async () => {
       await withMcpContext(
-        async (response, context) => {
+        async (response, context, args) => {
           const page = await context.newPage();
           response.setPage(page);
 
@@ -51,7 +54,7 @@ describe('thirdPartyDeveloperTools', () => {
             });
           });
 
-          await listThirdPartyDeveloperTools.handler(
+          await listThirdPartyDeveloperTools(args).handler(
             {params: {}, page},
             response,
             context,
@@ -84,7 +87,7 @@ describe('thirdPartyDeveloperTools', () => {
 
     it('handles empty response', async () => {
       await withMcpContext(
-        async (response, context) => {
+        async (response, context, args) => {
           const page = await context.newPage();
           response.setPage(page);
           await page.pptrPage.evaluate(() => {
@@ -94,7 +97,7 @@ describe('thirdPartyDeveloperTools', () => {
             });
           });
 
-          await listThirdPartyDeveloperTools.handler(
+          await listThirdPartyDeveloperTools(args).handler(
             {params: {}, page},
             response,
             context,
@@ -102,13 +105,14 @@ describe('thirdPartyDeveloperTools', () => {
 
           const result = await response.handle(context);
           assert.ok(result.structuredContent);
-          assert.deepStrictEqual(
-            (
-              result.structuredContent as {
-                thirdPartyDeveloperTools?: ToolGroups;
-              }
-            ).thirdPartyDeveloperTools,
-            undefined,
+          assert.deepStrictEqual(result.structuredContent, {
+            thirdPartyDeveloperTools: [],
+          });
+          const firstContent = result.content[0];
+          assert.ok(firstContent);
+          assert.strictEqual(
+            getTextContent(firstContent),
+            '## Third-party developer tools\nNo third-party developer tools available.',
           );
         },
         undefined,
@@ -118,7 +122,7 @@ describe('thirdPartyDeveloperTools', () => {
 
     it('handles no response', async () => {
       await withMcpContext(
-        async (response, context) => {
+        async (response, context, args) => {
           const page = await context.newPage();
           response.setPage(page);
           await page.pptrPage.evaluate(() => {
@@ -127,7 +131,7 @@ describe('thirdPartyDeveloperTools', () => {
             });
           });
 
-          await listThirdPartyDeveloperTools.handler(
+          await listThirdPartyDeveloperTools(args).handler(
             {params: {}, page},
             response,
             context,
@@ -135,13 +139,14 @@ describe('thirdPartyDeveloperTools', () => {
 
           const result = await response.handle(context);
           assert.ok(result.structuredContent);
-          assert.deepStrictEqual(
-            (
-              result.structuredContent as {
-                thirdPartyDeveloperTools?: ToolGroups;
-              }
-            ).thirdPartyDeveloperTools,
-            undefined,
+          assert.deepStrictEqual(result.structuredContent, {
+            thirdPartyDeveloperTools: [],
+          });
+          const firstContent = result.content[0];
+          assert.ok(firstContent);
+          assert.strictEqual(
+            getTextContent(firstContent),
+            '## Third-party developer tools\nNo third-party developer tools available.',
           );
         },
         undefined,
@@ -151,10 +156,10 @@ describe('thirdPartyDeveloperTools', () => {
 
     it('handles no eventListener', async () => {
       await withMcpContext(
-        async (response, context) => {
+        async (response, context, args) => {
           const page = await context.newPage();
           response.setPage(page);
-          await listThirdPartyDeveloperTools.handler(
+          await listThirdPartyDeveloperTools(args).handler(
             {params: {}, page},
             response,
             context,
@@ -162,13 +167,14 @@ describe('thirdPartyDeveloperTools', () => {
 
           const result = await response.handle(context);
           assert.ok(result.structuredContent);
-          assert.deepStrictEqual(
-            (
-              result.structuredContent as {
-                thirdPartyDeveloperTools?: ToolGroups;
-              }
-            ).thirdPartyDeveloperTools,
-            undefined,
+          assert.deepStrictEqual(result.structuredContent, {
+            thirdPartyDeveloperTools: [],
+          });
+          const firstContent = result.content[0];
+          assert.ok(firstContent);
+          assert.strictEqual(
+            getTextContent(firstContent),
+            '## Third-party developer tools\nNo third-party developer tools available.',
           );
         },
         undefined,
@@ -178,7 +184,7 @@ describe('thirdPartyDeveloperTools', () => {
 
     it('lists multiple toolgroups', async () => {
       await withMcpContext(
-        async (response, context) => {
+        async (response, context, args) => {
           const page = await context.newPage();
           response.setPage(page);
 
@@ -215,7 +221,7 @@ describe('thirdPartyDeveloperTools', () => {
             });
           });
 
-          await listThirdPartyDeveloperTools.handler(
+          await listThirdPartyDeveloperTools(args).handler(
             {params: {}, page},
             response,
             context,
@@ -235,9 +241,9 @@ describe('thirdPartyDeveloperTools', () => {
       );
     });
 
-    it('clears window.__dtmcp.toolGroups on subsequent getToolGroups calls', async () => {
+    it('clears window.__dtmcp.toolGroups on subsequent discoverThirdPartyDeveloperTools calls', async () => {
       await withMcpContext(
-        async (response, context) => {
+        async (response, context, args) => {
           const page = await context.newPage();
           response.setPage(page);
 
@@ -260,7 +266,7 @@ describe('thirdPartyDeveloperTools', () => {
             });
           });
 
-          await listThirdPartyDeveloperTools.handler(
+          await listThirdPartyDeveloperTools(args).handler(
             {params: {}, page},
             response,
             context,
@@ -272,7 +278,7 @@ describe('thirdPartyDeveloperTools', () => {
           );
           assert.strictEqual(groupsLength, 1);
 
-          await listThirdPartyDeveloperTools.handler(
+          await listThirdPartyDeveloperTools(args).handler(
             {params: {}, page},
             response,
             context,
@@ -294,12 +300,13 @@ describe('thirdPartyDeveloperTools', () => {
     async function setupThirdPartyDeveloperTools(
       response: McpResponse,
       context: McpContext,
+      args: ParsedArguments,
       evaluateFn: () => void,
     ) {
       const page = await context.newPage();
       response.setPage(page);
       await page.pptrPage.evaluate(evaluateFn);
-      await listThirdPartyDeveloperTools.handler(
+      await listThirdPartyDeveloperTools(args).handler(
         {params: {}, page},
         response,
         context,
@@ -308,141 +315,181 @@ describe('thirdPartyDeveloperTools', () => {
     }
 
     it('executes a tool', async () => {
-      await withMcpContext(
-        async (response, context) => {
-          await setupThirdPartyDeveloperTools(response, context, () => {
-            const mockToolGroup = {
-              name: 'test-group',
-              description: 'test description',
-              tools: [
-                {
-                  name: 'test-tool',
-                  description: 'test tool description',
-                  inputSchema: {
-                    type: 'object',
-                    properties: {
-                      arg: {type: 'string'},
-                    },
-                    required: ['arg'],
-                  },
-                  execute: () => 'result',
-                },
-              ],
-            };
-            window.addEventListener('devtoolstooldiscovery', (e: Event) => {
-              // @ts-expect-error Event has `respondWith`
-              e.respondWith(mockToolGroup);
-            });
-          });
-
-          await executeThirdPartyDeveloperTool.handler(
+      const {page, context, response, args} = createHandlerMocks({
+        categoryExperimentalThirdParty: true,
+      });
+      page.discoverThirdPartyDeveloperTools.resolves([
+        {
+          name: 'test-group',
+          description: 'test description',
+          tools: [
             {
-              params: {
-                toolName: 'test-tool',
-                params: JSON.stringify({arg: 'value'}),
+              name: 'test-tool',
+              description: 'test tool description',
+              inputSchema: {
+                type: 'object',
+                properties: {
+                  arg: {type: 'string'},
+                },
+                required: ['arg'],
               },
-              page: context.getSelectedMcpPage(),
             },
-            response,
-            context,
-          );
-          assert.strictEqual(
-            response.responseLines[0],
-            JSON.stringify('result', null, 2),
-          );
+          ],
         },
-        undefined,
-        {categoryExperimentalThirdParty: true},
+      ]);
+
+      await executeThirdPartyDeveloperTool(args).handler(
+        {
+          params: {
+            toolName: 'test-tool',
+            params: {arg: 'value'},
+          },
+          page,
+        },
+        response,
+        context,
+      );
+
+      sinon.assert.calledOnceWithExactly(page.discoverThirdPartyDeveloperTools);
+      sinon.assert.calledOnceWithExactly(
+        page.executeThirdPartyDeveloperTool,
+        'test-tool',
+        {arg: 'value'},
+        response,
+      );
+      sinon.assert.callOrder(
+        page.discoverThirdPartyDeveloperTools,
+        page.executeThirdPartyDeveloperTool,
       );
     });
 
     it('throws if tool not found in list', async () => {
-      await withMcpContext(async (response, context) => {
-        await setupThirdPartyDeveloperTools(response, context, () => {
-          const mockToolGroup = {
-            name: 'test-group',
-            description: 'test description',
-            tools: [],
-          };
-          window.addEventListener('devtoolstooldiscovery', (e: Event) => {
-            // @ts-expect-error Event has `respondWith`
-            e.respondWith(mockToolGroup);
-          });
-        });
-
-        await assert.rejects(
-          async () => {
-            await executeThirdPartyDeveloperTool.handler(
-              {
-                params: {
-                  toolName: 'missing-tool',
-                  params: JSON.stringify({}),
-                },
-                page: context.getSelectedMcpPage(),
-              },
-              response,
-              context,
-            );
-          },
-          {message: /Tool missing-tool not found/},
-        );
+      const {page, context, response, args} = createHandlerMocks({
+        categoryExperimentalThirdParty: true,
       });
+      page.discoverThirdPartyDeveloperTools.resolves([
+        {
+          name: 'test-group',
+          description: 'test description',
+          tools: [],
+        },
+      ]);
+
+      await assert.rejects(
+        async () => {
+          await executeThirdPartyDeveloperTool(args).handler(
+            {
+              params: {
+                toolName: 'missing-tool',
+                params: {},
+              },
+              page,
+            },
+            response,
+            context,
+          );
+        },
+        {message: /Tool missing-tool not found/},
+      );
+
+      sinon.assert.calledOnceWithExactly(page.discoverThirdPartyDeveloperTools);
+      sinon.assert.notCalled(page.executeThirdPartyDeveloperTool);
+    });
+
+    it('parses valid JSON object params and rejects non-object or invalid JSON in schema', () => {
+      const {args} = createHandlerMocks();
+      const schema = zod.object(executeThirdPartyDeveloperTool(args).schema);
+
+      assert.strictEqual(jsonObjectTransform(undefined), undefined);
+      assert.strictEqual(jsonObjectTransform(''), undefined);
+      assert.deepStrictEqual(
+        schema.safeParse({
+          pageId: 1,
+          toolName: 'test-tool',
+          params: JSON.stringify({arg: 'value'}),
+        }),
+        {
+          success: true,
+          data: {
+            pageId: 1,
+            toolName: 'test-tool',
+            params: {arg: 'value'},
+          },
+        },
+      );
+
+      const arrayResult = schema.safeParse({
+        pageId: 1,
+        toolName: 'test-tool',
+        params: '[]',
+      });
+      assert.strictEqual(arrayResult.success, false);
+      assert.strictEqual(
+        arrayResult.error.issues[0].message,
+        'Invalid input: expected record, received array',
+      );
+
+      const invalidJsonResult = schema.safeParse({
+        pageId: 1,
+        toolName: 'test-tool',
+        params: 'invalid',
+      });
+      assert.strictEqual(invalidJsonResult.success, false);
+      assert.match(
+        invalidJsonResult.error.issues[0].message,
+        /Unexpected token 'i', "invalid" is not valid JSON/,
+      );
     });
 
     it('throws if parameters are invalid', async () => {
-      await withMcpContext(
-        async (response, context) => {
-          await setupThirdPartyDeveloperTools(response, context, () => {
-            const mockToolGroup = {
-              name: 'test-group',
-              description: 'test description',
-              tools: [
-                {
-                  name: 'test-tool',
-                  description: 'test tool description',
-                  inputSchema: {
-                    type: 'object',
-                    properties: {
-                      arg: {type: 'string'},
-                    },
-                    required: ['arg'],
-                  },
-                  execute: () => 'result',
+      const {page, context, response, args} = createHandlerMocks({
+        categoryExperimentalThirdParty: true,
+      });
+      page.discoverThirdPartyDeveloperTools.resolves([
+        {
+          name: 'test-group',
+          description: 'test description',
+          tools: [
+            {
+              name: 'test-tool',
+              description: 'test tool description',
+              inputSchema: {
+                type: 'object',
+                properties: {
+                  arg: {type: 'string'},
                 },
-              ],
-            };
-            window.addEventListener('devtoolstooldiscovery', (e: Event) => {
-              // @ts-expect-error Event has `respondWith`
-              e.respondWith(mockToolGroup);
-            });
-          });
-
-          await assert.rejects(
-            async () => {
-              await executeThirdPartyDeveloperTool.handler(
-                {
-                  params: {
-                    toolName: 'test-tool',
-                    params: JSON.stringify({}), // Missing required 'arg'
-                  },
-                  page: context.getSelectedMcpPage(),
-                },
-                response,
-                context,
-              );
+                required: ['arg'],
+              },
             },
-            {message: /Invalid parameters for tool test-tool/},
+          ],
+        },
+      ]);
+
+      await assert.rejects(
+        async () => {
+          await executeThirdPartyDeveloperTool(args).handler(
+            {
+              params: {
+                toolName: 'test-tool',
+                params: {}, // Missing required 'arg'
+              },
+              page,
+            },
+            response,
+            context,
           );
         },
-        undefined,
-        {categoryExperimentalThirdParty: true},
+        {message: /Invalid parameters for tool test-tool/},
       );
+
+      sinon.assert.calledOnceWithExactly(page.discoverThirdPartyDeveloperTools);
+      sinon.assert.notCalled(page.executeThirdPartyDeveloperTool);
     });
 
     it('handles JSON result', async () => {
       await withMcpContext(
-        async (response, context) => {
-          await setupThirdPartyDeveloperTools(response, context, () => {
+        async (response, context, args) => {
+          await setupThirdPartyDeveloperTools(response, context, args, () => {
             const mockToolGroup = {
               name: 'test-group',
               description: 'test description',
@@ -461,11 +508,11 @@ describe('thirdPartyDeveloperTools', () => {
             });
           });
 
-          await executeThirdPartyDeveloperTool.handler(
+          await executeThirdPartyDeveloperTool(args).handler(
             {
               params: {
                 toolName: 'test-tool',
-                params: JSON.stringify({}),
+                params: {},
               },
               page: context.getSelectedMcpPage(),
             },
@@ -483,12 +530,12 @@ describe('thirdPartyDeveloperTools', () => {
     });
 
     it('replaces uid with element handle in params', async () => {
-      await withMcpContext(async (response, context) => {
+      await withMcpContext(async (response, context, args) => {
         const page = await context.newPage();
         response.setPage(page);
 
-        page.thirdPartyDeveloperTools = [
-          {
+        await page.pptrPage.evaluate(() => {
+          const mockToolGroup = {
             name: 'test-group',
             description: 'test description',
             tools: [
@@ -502,32 +549,29 @@ describe('thirdPartyDeveloperTools', () => {
                   },
                   required: ['element'],
                 },
+                execute: async (toolArgs: Record<string, unknown>) => {
+                  const el = toolArgs.element;
+                  if (el instanceof HTMLElement) {
+                    return {
+                      isElement: true,
+                      tagName: el.tagName,
+                      id: el.id,
+                    };
+                  }
+                  return {
+                    isElement: false,
+                    tagName: '',
+                    id: '',
+                  };
+                },
               },
             ],
-          },
-        ];
-
-        await page.pptrPage.evaluate(() => {
-          window.__dtmcp = {
-            executeTool: async (
-              _name: string,
-              args: Record<string, unknown>,
-            ) => {
-              const el = args.element;
-              if (el instanceof HTMLElement) {
-                return {
-                  isElement: true,
-                  tagName: el.tagName,
-                  id: el.id,
-                };
-              }
-              return {
-                isElement: false,
-                tagName: '',
-                id: '',
-              };
-            },
           };
+          window.addEventListener('devtoolstooldiscovery', (e: Event) => {
+            if ('respondWith' in e && typeof e.respondWith === 'function') {
+              e.respondWith(mockToolGroup);
+            }
+          });
         });
 
         await page.pptrPage.evaluate(() => {
@@ -548,13 +592,13 @@ describe('thirdPartyDeveloperTools', () => {
           throw new Error('Not found');
         };
 
-        await executeThirdPartyDeveloperTool.handler(
+        await executeThirdPartyDeveloperTool(args).handler(
           {
             params: {
               toolName: 'test-tool',
-              params: JSON.stringify({element: {uid: 'some-uid'}}),
+              params: {element: {uid: 'some-uid'}},
             },
-            page: page,
+            page,
           },
           response,
           context,
@@ -577,8 +621,8 @@ describe('thirdPartyDeveloperTools', () => {
 
     it('processToolResult replaces functions with "<Function object>"', async () => {
       await withMcpContext(
-        async (response, context) => {
-          await setupThirdPartyDeveloperTools(response, context, () => {
+        async (response, context, args) => {
+          await setupThirdPartyDeveloperTools(response, context, args, () => {
             const mockToolGroup = {
               name: 'test-group',
               description: 'test description',
@@ -600,11 +644,11 @@ describe('thirdPartyDeveloperTools', () => {
             });
           });
 
-          await executeThirdPartyDeveloperTool.handler(
+          await executeThirdPartyDeveloperTool(args).handler(
             {
               params: {
                 toolName: 'test-tool',
-                params: JSON.stringify({}),
+                params: {},
               },
               page: context.getSelectedMcpPage(),
             },
@@ -623,8 +667,8 @@ describe('thirdPartyDeveloperTools', () => {
 
     it('processToolResult replaces circular references with "<Circular reference>"', async () => {
       await withMcpContext(
-        async (response, context) => {
-          await setupThirdPartyDeveloperTools(response, context, () => {
+        async (response, context, args) => {
+          await setupThirdPartyDeveloperTools(response, context, args, () => {
             const mockToolGroup = {
               name: 'test-group',
               description: 'test description',
@@ -647,11 +691,11 @@ describe('thirdPartyDeveloperTools', () => {
             });
           });
 
-          await executeThirdPartyDeveloperTool.handler(
+          await executeThirdPartyDeveloperTool(args).handler(
             {
               params: {
                 toolName: 'test-tool',
-                params: JSON.stringify({}),
+                params: {},
               },
               page: context.getSelectedMcpPage(),
             },
@@ -670,8 +714,8 @@ describe('thirdPartyDeveloperTools', () => {
 
     it('processToolResult replaces non-plain objects with "<ConstructorName instance>"', async () => {
       await withMcpContext(
-        async (response, context) => {
-          await setupThirdPartyDeveloperTools(response, context, () => {
+        async (response, context, args) => {
+          await setupThirdPartyDeveloperTools(response, context, args, () => {
             class CustomClass {
               val = 'value';
             }
@@ -696,11 +740,11 @@ describe('thirdPartyDeveloperTools', () => {
             });
           });
 
-          await executeThirdPartyDeveloperTool.handler(
+          await executeThirdPartyDeveloperTool(args).handler(
             {
               params: {
                 toolName: 'test-tool',
-                params: JSON.stringify({}),
+                params: {},
               },
               page: context.getSelectedMcpPage(),
             },
@@ -721,14 +765,14 @@ describe('thirdPartyDeveloperTools', () => {
       );
     });
 
-    it('stashDOMElement stashes elements and returns UID', async () => {
+    it('processToolResult handles symbols, bigints, circular arrays, shared references, and null-prototype objects', async () => {
       await withMcpContext(
-        async (response, context) => {
+        async (response, context, args) => {
           const page = await context.newPage();
           response.setPage(page);
 
-          page.thirdPartyDeveloperTools = [
-            {
+          await page.pptrPage.evaluate(() => {
+            const mockToolGroup = {
               name: 'test-group',
               description: 'test description',
               tools: [
@@ -736,29 +780,105 @@ describe('thirdPartyDeveloperTools', () => {
                   name: 'test-tool',
                   description: 'test tool description',
                   inputSchema: {},
+                  execute: async () => {
+                    const circularArr: unknown[] = ['item'];
+                    circularArr.push(circularArr);
+                    const sharedObj = {sharedKey: 'sharedVal'};
+                    const nullProtoObj: Record<string, unknown> =
+                      Object.create(null);
+                    nullProtoObj.key = 'val';
+                    const AnonymousClass = (() => class {})();
+                    return {
+                      sym: Symbol('test-sym'),
+                      big: BigInt(42),
+                      circularArr,
+                      shared1: sharedObj,
+                      shared2: sharedObj,
+                      nullProtoObj,
+                      anonInstance: new AnonymousClass(),
+                    };
+                  },
                 },
               ],
-            },
-          ];
-
-          await page.pptrPage.evaluate(() => {
-            window.__dtmcp = {
-              executeTool: async () => {
-                const div = document.createElement('div');
-                div.id = 'test-element';
-                document.body.appendChild(div);
-                return div;
-              },
             };
+            window.addEventListener('devtoolstooldiscovery', (e: Event) => {
+              if ('respondWith' in e && typeof e.respondWith === 'function') {
+                e.respondWith(mockToolGroup);
+              }
+            });
           });
 
-          await executeThirdPartyDeveloperTool.handler(
+          await executeThirdPartyDeveloperTool(args).handler(
             {
               params: {
                 toolName: 'test-tool',
-                params: JSON.stringify({}),
+                params: {},
               },
-              page: page,
+              page,
+            },
+            response,
+            context,
+          );
+          assert.strictEqual(
+            response.responseLines[0],
+            JSON.stringify(
+              {
+                sym: 'Symbol(test-sym)',
+                big: '42n',
+                circularArr: ['item', '<Circular reference>'],
+                shared1: {sharedKey: 'sharedVal'},
+                shared2: {sharedKey: 'sharedVal'},
+                nullProtoObj: {key: 'val'},
+                anonInstance: '<Object instance>',
+              },
+              null,
+              2,
+            ),
+          );
+        },
+        undefined,
+        {categoryExperimentalThirdParty: true},
+      );
+    });
+
+    it('stashDOMElement stashes elements and returns UID', async () => {
+      await withMcpContext(
+        async (response, context, args) => {
+          const page = await context.newPage();
+          response.setPage(page);
+
+          await page.pptrPage.evaluate(() => {
+            const mockToolGroup = {
+              name: 'test-group',
+              description: 'test description',
+              tools: [
+                {
+                  name: 'test-tool',
+                  description: 'test tool description',
+                  inputSchema: {},
+                  execute: async () => {
+                    const div = document.createElement('div');
+                    div.id = 'test-element';
+                    document.body.appendChild(div);
+                    return div;
+                  },
+                },
+              ],
+            };
+            window.addEventListener('devtoolstooldiscovery', (e: Event) => {
+              if ('respondWith' in e && typeof e.respondWith === 'function') {
+                e.respondWith(mockToolGroup);
+              }
+            });
+          });
+
+          await executeThirdPartyDeveloperTool(args).handler(
+            {
+              params: {
+                toolName: 'test-tool',
+                params: {},
+              },
+              page,
             },
             response,
             context,
@@ -776,12 +896,12 @@ describe('thirdPartyDeveloperTools', () => {
 
     it('creates a new snapshot if the third-party developer tool response contains a DOM element', async () => {
       await withMcpContext(
-        async (response, context) => {
+        async (response, context, args) => {
           const page = await context.newPage();
           response.setPage(page);
 
-          page.thirdPartyDeveloperTools = [
-            {
+          await page.pptrPage.evaluate(() => {
+            const mockToolGroup = {
               name: 'test-group',
               description: 'test description',
               tools: [
@@ -789,29 +909,29 @@ describe('thirdPartyDeveloperTools', () => {
                   name: 'test-tool',
                   description: 'test tool description',
                   inputSchema: {},
+                  execute: async () => {
+                    const div = document.createElement('div');
+                    div.id = 'test-element';
+                    document.body.appendChild(div);
+                    return div;
+                  },
                 },
               ],
-            },
-          ];
-
-          await page.pptrPage.evaluate(() => {
-            window.__dtmcp = {
-              executeTool: async () => {
-                const div = document.createElement('div');
-                div.id = 'test-element';
-                document.body.appendChild(div);
-                return div;
-              },
             };
+            window.addEventListener('devtoolstooldiscovery', (e: Event) => {
+              if ('respondWith' in e && typeof e.respondWith === 'function') {
+                e.respondWith(mockToolGroup);
+              }
+            });
           });
 
-          await executeThirdPartyDeveloperTool.handler(
+          await executeThirdPartyDeveloperTool(args).handler(
             {
               params: {
                 toolName: 'test-tool',
-                params: JSON.stringify({}),
+                params: {},
               },
-              page: page,
+              page,
             },
             response,
             context,
@@ -829,12 +949,12 @@ describe('thirdPartyDeveloperTools', () => {
 
     it('does not create a new snapshot if the third-party developer tool response does not contain a DOM element', async () => {
       await withMcpContext(
-        async (response, context) => {
+        async (response, context, args) => {
           const page = await context.newPage();
           response.setPage(page);
 
-          page.thirdPartyDeveloperTools = [
-            {
+          await page.pptrPage.evaluate(() => {
+            const mockToolGroup = {
               name: 'test-group',
               description: 'test description',
               tools: [
@@ -842,30 +962,30 @@ describe('thirdPartyDeveloperTools', () => {
                   name: 'test-tool',
                   description: 'test tool description',
                   inputSchema: {},
+                  execute: async () => {
+                    return 'simple-result';
+                  },
                 },
               ],
-            },
-          ];
-
-          await page.pptrPage.evaluate(() => {
-            window.__dtmcp = {
-              executeTool: async () => {
-                return 'simple-result';
-              },
             };
+            window.addEventListener('devtoolstooldiscovery', (e: Event) => {
+              if ('respondWith' in e && typeof e.respondWith === 'function') {
+                e.respondWith(mockToolGroup);
+              }
+            });
           });
 
           const stubSnapshot = sinon
             .stub(TextSnapshot, 'create')
-            .resolves({} as TextSnapshot);
+            .resolves(sinon.createStubInstance(TextSnapshot));
 
-          await executeThirdPartyDeveloperTool.handler(
+          await executeThirdPartyDeveloperTool(args).handler(
             {
               params: {
                 toolName: 'test-tool',
-                params: JSON.stringify({}),
+                params: {},
               },
-              page: page,
+              page,
             },
             response,
             context,
@@ -887,10 +1007,115 @@ describe('thirdPartyDeveloperTools', () => {
       );
     });
 
+    it('executes a tool after the page reloads itself', async () => {
+      await withMcpContext(
+        async (response, context, args) => {
+          const page = await context.newPage();
+          response.setPage(page);
+
+          await page.pptrPage.evaluateOnNewDocument(() => {
+            const mockToolGroup = {
+              name: 'test-group',
+              description: 'test description',
+              tools: [
+                {
+                  name: 'test-tool',
+                  description: 'test tool description',
+                  inputSchema: {},
+                  execute: () => ({reloaded: true}),
+                },
+              ],
+            };
+            window.addEventListener('devtoolstooldiscovery', (e: Event) => {
+              if ('respondWith' in e && typeof e.respondWith === 'function') {
+                e.respondWith(mockToolGroup);
+              }
+            });
+          });
+          await page.pptrPage.reload();
+
+          await listThirdPartyDeveloperTools(args).handler(
+            {params: {}, page},
+            response,
+            context,
+          );
+          await response.handle(context);
+
+          await page.pptrPage.reload();
+
+          await executeThirdPartyDeveloperTool(args).handler(
+            {
+              params: {
+                toolName: 'test-tool',
+                params: {},
+              },
+              page,
+            },
+            response,
+            context,
+          );
+          assert.strictEqual(
+            response.responseLines[0],
+            JSON.stringify({reloaded: true}, null, 2),
+          );
+        },
+        undefined,
+        {categoryExperimentalThirdParty: true},
+      );
+    });
+
+    it('throws if tool is no longer exposed after the page reloads itself', async () => {
+      await withMcpContext(
+        async (response, context, args) => {
+          await setupThirdPartyDeveloperTools(response, context, args, () => {
+            const mockToolGroup = {
+              name: 'test-group',
+              description: 'test description',
+              tools: [
+                {
+                  name: 'test-tool',
+                  description: 'test tool description',
+                  inputSchema: {},
+                  execute: () => ({foo: 'bar'}),
+                },
+              ],
+            };
+            window.addEventListener('devtoolstooldiscovery', (e: Event) => {
+              if ('respondWith' in e && typeof e.respondWith === 'function') {
+                e.respondWith(mockToolGroup);
+              }
+            });
+          });
+
+          const page = context.getSelectedMcpPage();
+          await page.pptrPage.reload();
+
+          await assert.rejects(
+            async () => {
+              await executeThirdPartyDeveloperTool(args).handler(
+                {
+                  params: {
+                    toolName: 'test-tool',
+                    params: {},
+                  },
+                  page,
+                },
+                response,
+                context,
+              );
+            },
+            {message: /Tool test-tool not found/},
+          );
+        },
+        undefined,
+        {categoryExperimentalThirdParty: true},
+      );
+    });
+
     it('disposes old handles when executing third party developer tools', async () => {
       await withMcpContext(
-        async (response, context) => {
-          await setupThirdPartyDeveloperTools(response, context, () => {
+        async (response, context, args) => {
+          await setupThirdPartyDeveloperTools(response, context, args, () => {
             const mockToolGroup = {
               name: 'test-group',
               description: 'test description',
@@ -918,11 +1143,11 @@ describe('thirdPartyDeveloperTools', () => {
             assert.fail('No page found');
           }
 
-          await executeThirdPartyDeveloperTool.handler(
+          await executeThirdPartyDeveloperTool(args).handler(
             {
               params: {
                 toolName: 'test-tool',
-                params: JSON.stringify({}),
+                params: {},
               },
               page,
             },
@@ -935,11 +1160,11 @@ describe('thirdPartyDeveloperTools', () => {
           // @ts-expect-error Internal Puppeteer API
           assert.ok(!firstHandles[0].disposed);
 
-          await executeThirdPartyDeveloperTool.handler(
+          await executeThirdPartyDeveloperTool(args).handler(
             {
               params: {
                 toolName: 'test-tool',
-                params: JSON.stringify({}),
+                params: {},
               },
               page,
             },

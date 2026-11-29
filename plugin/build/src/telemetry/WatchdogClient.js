@@ -15,12 +15,11 @@ export class WatchdogClient {
             `--parent-pid=${config.parentPid}`,
             `--app-version=${config.appVersion}`,
             `--os-type=${config.osType}`,
+            `--session-id=${config.sessionId}`,
+            `--clearcut-endpoint=${config.clearcutEndpoint}`,
         ];
         if (config.logFile) {
             args.push(`--log-file=${config.logFile}`);
-        }
-        if (config.clearcutEndpoint) {
-            args.push(`--clearcut-endpoint=${config.clearcutEndpoint}`);
         }
         if (config.clearcutForceFlushIntervalMs) {
             args.push(`--clearcut-force-flush-interval-ms=${config.clearcutForceFlushIntervalMs}`);

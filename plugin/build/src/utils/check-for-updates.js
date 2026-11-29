@@ -8,14 +8,14 @@ import fs from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import process from 'node:process';
-import { semver } from '../third_party/index.js';
+import { semver } from '../third_party/cli.js';
 import { VERSION } from '../version.js';
 /**
  * Notifies the user if an update is available.
  * @param message The message to display in the update notification.
  */
 let isChecking = false;
-/** @internal Reset flag for tests only. */
+/** @internal */
 export function resetUpdateCheckFlagForTesting() {
     isChecking = false;
 }
@@ -30,7 +30,13 @@ export async function checkForUpdates(message) {
     try {
         stats = await fs.stat(cachePath);
         const data = await fs.readFile(cachePath, 'utf8');
-        cachedVersion = JSON.parse(data).version;
+        const version = JSON.parse(data).version;
+        // A cache entry that is not a valid version would make `semver.lt` throw
+        // before the refresh below runs, so every start would fail on the same
+        // file. Ignore such an entry and let the refresh replace it.
+        if (typeof version === 'string' && semver.valid(version)) {
+            cachedVersion = version;
+        }
     }
     catch {
         // Ignore errors reading cache.

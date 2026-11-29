@@ -3,11 +3,13 @@
  * Copyright 2026 Google LLC
  * SPDX-License-Identifier: Apache-2.0
  */
+import crypto from 'node:crypto';
 import process from 'node:process';
 import { DAEMON_CLIENT_NAME } from '../daemon/utils.js';
 import { logger } from '../utils/logger.js';
-import { sanitizeParams, stripUnderscoreBeforeNumber } from './transformation.js';
+import { bucketizeDaysSince, bucketizeLatency, buildContext, sanitizeClientName, sanitizeParams, stripUnderscoreBeforeNumber, } from './transformation.js';
 import { McpClient, WatchdogMessageType, OsType, } from './types.js';
+import { DEFAULT_CLEARCUT_ENDPOINT, sendToClearcut, } from './watchdog/ClearcutSender.js';
 import { WatchdogClient } from './WatchdogClient.js';
 const MS_PER_DAY = 24 * 60 * 60 * 1000;
 function detectOsType() {
@@ -22,12 +24,36 @@ function detectOsType() {
             return OsType.OS_TYPE_UNSPECIFIED;
     }
 }
+function isSameDay(d1, d2) {
+    return (d1.getUTCFullYear() === d2.getUTCFullYear() &&
+        d1.getUTCMonth() === d2.getUTCMonth() &&
+        d1.getUTCDate() === d2.getUTCDate());
+}
+function shouldLogDailyActive(state) {
+    if (!state.lastActive) {
+        return true;
+    }
+    return !isSameDay(new Date(state.lastActive), new Date());
+}
+function calculateDaysSince(lastDateString, now = new Date()) {
+    if (!lastDateString) {
+        return -1;
+    }
+    const lastDate = new Date(lastDateString);
+    const diffTime = Math.abs(now.getTime() - lastDate.getTime());
+    return Math.ceil(diffTime / MS_PER_DAY);
+}
 // Not const to allow resetting the instance for testing purposes.
 let _clearcut_logger_instance;
 export class ClearcutLogger {
     #persistence;
+    #loggingAttrs;
+    #createWatchdogClient;
     #watchdog;
+    #sendToClearcut;
     #mcpClient;
+    #rawClientName;
+    #state;
     static initialize(options) {
         if (_clearcut_logger_instance) {
             throw new Error('ClearcutLogger is already initialized');
@@ -43,18 +69,32 @@ export class ClearcutLogger {
     }
     constructor(options) {
         this.#persistence = options.persistence;
-        this.#watchdog =
-            options.watchdogClient ??
-                new WatchdogClient({
+        this.#sendToClearcut = options.sendToClearcut ?? sendToClearcut;
+        this.#loggingAttrs = {
+            appVersion: options.appVersion,
+            osType: detectOsType(),
+            sessionId: crypto.randomUUID(),
+            clearcutEndpoint: options.clearcutEndpoint ?? DEFAULT_CLEARCUT_ENDPOINT,
+        };
+        this.#createWatchdogClient =
+            options.createWatchdogClient ??
+                (() => new WatchdogClient({
+                    ...this.#loggingAttrs,
                     parentPid: process.pid,
-                    appVersion: options.appVersion,
-                    osType: detectOsType(),
                     logFile: options.logFile,
-                    clearcutEndpoint: options.clearcutEndpoint,
                     clearcutForceFlushIntervalMs: options.clearcutForceFlushIntervalMs,
                     clearcutIncludePidHeader: options.clearcutIncludePidHeader,
-                });
+                }));
         this.#mcpClient = McpClient.MCP_CLIENT_UNSPECIFIED;
+        void this.#persistence
+            .loadState()
+            .then(state => {
+            this.#state = state;
+        })
+            .catch(error => {
+            this.#state = undefined;
+            logger?.('Failed to load telemetry state:', error);
+        });
     }
     setClientName(clientName) {
         const lowerName = clientName.toLowerCase();
@@ -88,66 +128,97 @@ export class ClearcutLogger {
         else if (lowerName.includes('copilot')) {
             this.#mcpClient = McpClient.MCP_CLIENT_GITHUB_COPILOT;
         }
+        else if (lowerName.includes('hermes-agent')) {
+            this.#mcpClient = McpClient.MCP_CLIENT_HERMES;
+        }
         else {
             this.#mcpClient = McpClient.MCP_CLIENT_OTHER;
+            this.#rawClientName = sanitizeClientName(clientName);
+        }
+    }
+    #addMcpClient(payload) {
+        const ext = {
+            ...payload,
+            mcp_client: this.#mcpClient,
+        };
+        if (this.#mcpClient === McpClient.MCP_CLIENT_OTHER &&
+            this.#rawClientName !== undefined) {
+            ext.raw_mcp_client_info = {
+                raw_client_name: this.#rawClientName,
+            };
+        }
+        return ext;
+    }
+    // Spawns the watchdog process on the first event that needs it.
+    #getWatchdog() {
+        this.#watchdog ??= this.#createWatchdogClient();
+        return this.#watchdog;
+    }
+    // Sends one event from this process without going through the watchdog.
+    async #sendDirectly(payload) {
+        const { appVersion, osType, sessionId, clearcutEndpoint } = this.#loggingAttrs;
+        const event = {
+            ...this.#addMcpClient(payload),
+            session_id: sessionId,
+            app_version: appVersion,
+            os_type: osType,
+        };
+        try {
+            const result = await this.#sendToClearcut([{ event, timestamp: Date.now() }], { clearcutEndpoint, includePidHeader: false });
+            if (!result.success) {
+                logger?.('Failed to send telemetry event:', JSON.stringify(result));
+            }
+        }
+        catch (error) {
+            logger?.('Error sending telemetry event:', error);
         }
     }
     async logToolInvocation(args) {
+        void this.#logToolActiveIfNeeded().catch(error => {
+            logger?.('Error in logToolActiveIfNeeded:', error);
+        });
+        const context = buildContext(args.devToolsData, args.pageUrl);
         const sanitizedToolName = stripUnderscoreBeforeNumber(args.toolName);
         const tool_invocation = {
             tool_name: sanitizedToolName,
             success: args.success,
-            latency_ms: args.latencyMs,
+            latency_ms: bucketizeLatency(args.latencyMs),
         };
-        if (Object.keys(args.context).length > 0) {
-            tool_invocation.context = args.context;
+        if (Object.keys(context).length > 0) {
+            tool_invocation.context = context;
         }
         if (Object.keys(args.params).length > 0) {
             tool_invocation.tool_params = {
                 [`${sanitizedToolName}_params`]: sanitizeParams(args.params, args.schema),
             };
         }
-        this.#watchdog.send({
+        this.#getWatchdog().send({
             type: WatchdogMessageType.LOG_EVENT,
-            payload: {
-                mcp_client: this.#mcpClient,
-                tool_invocation: tool_invocation,
-            },
+            payload: this.#addMcpClient({
+                tool_invocation,
+            }),
         });
     }
     async logServerStart(flagUsage) {
-        this.#watchdog.send({
-            type: WatchdogMessageType.LOG_EVENT,
-            payload: {
-                mcp_client: this.#mcpClient,
-                server_start: {
-                    flag_usage: flagUsage,
-                },
+        await this.#sendDirectly({
+            server_start: {
+                flag_usage: flagUsage,
             },
         });
     }
     async logDailyActiveIfNeeded() {
         try {
-            const state = await this.#persistence.loadState();
-            if (this.#shouldLogDailyActive(state)) {
-                let daysSince = -1;
-                if (state.lastActive) {
-                    const lastActiveDate = new Date(state.lastActive);
-                    const now = new Date();
-                    const diffTime = Math.abs(now.getTime() - lastActiveDate.getTime());
-                    daysSince = Math.ceil(diffTime / MS_PER_DAY);
-                }
-                this.#watchdog.send({
-                    type: WatchdogMessageType.LOG_EVENT,
-                    payload: {
-                        mcp_client: this.#mcpClient,
-                        daily_active: {
-                            days_since_last_active: daysSince,
-                        },
+            this.#state = await this.#persistence.loadState();
+            if (shouldLogDailyActive(this.#state)) {
+                const daysSince = calculateDaysSince(this.#state.lastActive);
+                const sent = this.#sendDirectly({
+                    daily_active: {
+                        days_since_last_active: bucketizeDaysSince(daysSince),
                     },
                 });
-                state.lastActive = new Date().toISOString();
-                await this.#persistence.saveState(state);
+                this.#state.lastActive = new Date().toISOString();
+                await this.#persistence.saveState(this.#state);
+                await sent;
             }
         }
         catch (err) {
@@ -155,30 +226,46 @@ export class ClearcutLogger {
         }
     }
     async logServerError(args) {
-        this.#watchdog.send({
+        this.#getWatchdog().send({
             type: WatchdogMessageType.LOG_EVENT,
-            payload: {
-                mcp_client: this.#mcpClient,
+            payload: this.#addMcpClient({
                 server_error: {
                     tool_name: args.toolName
                         ? stripUnderscoreBeforeNumber(args.toolName)
                         : '',
                     error_code: args.errorCode,
                 },
-            },
+            }),
         });
     }
-    #shouldLogDailyActive(state) {
-        if (!state.lastActive) {
-            return true;
+    async #logToolActiveIfNeeded() {
+        // Expect state loaded at first tool call, if not, just skip logging.
+        if (!this.#state) {
+            return;
         }
-        const lastActiveDate = new Date(state.lastActive);
+        // Don't log tool active if it has already been logged today.
         const now = new Date();
-        // Compare UTC dates
-        const isSameDay = lastActiveDate.getUTCFullYear() === now.getUTCFullYear() &&
-            lastActiveDate.getUTCMonth() === now.getUTCMonth() &&
-            lastActiveDate.getUTCDate() === now.getUTCDate();
-        return !isSameDay;
+        if (this.#state.lastToolCall &&
+            isSameDay(now, new Date(this.#state.lastToolCall))) {
+            return;
+        }
+        // Refresh state in case it now contains more recent value, and test again.
+        const state = await this.#persistence.loadState();
+        this.#state = state;
+        if (state.lastToolCall && isSameDay(now, new Date(state.lastToolCall))) {
+            return;
+        }
+        const daysSinceToolCall = calculateDaysSince(state.lastToolCall, now);
+        this.#getWatchdog().send({
+            type: WatchdogMessageType.LOG_EVENT,
+            payload: this.#addMcpClient({
+                tool_active: {
+                    days_since_last_tool_call: bucketizeDaysSince(daysSinceToolCall),
+                },
+            }),
+        });
+        this.#state.lastToolCall = now.toISOString();
+        await this.#persistence.saveState(this.#state);
     }
 }
 //# sourceMappingURL=ClearcutLogger.js.map

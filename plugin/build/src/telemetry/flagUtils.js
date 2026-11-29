@@ -3,9 +3,8 @@
  * Copyright 2026 Google LLC
  * SPDX-License-Identifier: Apache-2.0
  */
-import { DevTools } from '../third_party/index.js';
+import { StringUtilities } from '../third_party/index.js';
 import { stripUnderscoreBeforeNumber } from './transformation.js';
-const { StringUtilities } = DevTools.Platform;
 /**
  * For enums, log the value as uppercase.
  * We're going to have an enum for such flags with choices represented

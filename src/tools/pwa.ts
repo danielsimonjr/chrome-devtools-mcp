@@ -4,10 +4,20 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+import type {ParsedArguments} from '../config/mcp-options.js';
 import {zod} from '../third_party/index.js';
+import {validateUrl} from '../utils/url.js';
 
 import {ToolCategory} from './categories.js';
-import {defineTool} from './ToolDefinition.js';
+import {defineTool, type ToolFactory} from './ToolDefinition.js';
+
+function validatePwaUrl(url: string, args: ParsedArguments): void {
+  validateUrl(url, {
+    javascriptEvaluation: args.javascriptEvaluation,
+    categoryExtensions: args.categoryExtensions,
+    fileNavigations: args.fileNavigations,
+  });
+}
 
 const manifestIdSchema = zod
   .string()
@@ -28,7 +38,7 @@ const displayModeSchema = zod
       'app-window experience.',
   );
 
-export const installPwa = defineTool({
+export const installPwa: ToolFactory = defineTool((args: ParsedArguments) => ({
   name: 'install_pwa',
   description:
     'Installs a Progressive Web App (PWA) identified by its manifest ID. ' +
@@ -50,16 +60,26 @@ export const installPwa = defineTool({
     displayMode: displayModeSchema,
   },
   blockedByDialog: false,
+  concurrency: 'exclusive',
   // We do not validate file paths for remote browser instances
   // because they are on the remote host and not accessed by the MCP server.
   verifyFilesSchema: {
     installUrlOrBundleUrl: {
       local: true,
       remote: false,
+      // May be an http(s):// or file:// signed web bundle URL handed to the
+      // browser, so allow URLs through; a plain path is still validated.
+      allowUrl: true,
     },
   },
   handler: async (request, response, context) => {
     const {manifestId, installUrlOrBundleUrl, displayMode} = request.params;
+    // Without an install URL, the browser installs from the manifest ID.
+    validatePwaUrl(manifestId, args);
+    // A plain file path is not a URL and was already confined to the roots.
+    if (installUrlOrBundleUrl && URL.canParse(installUrlOrBundleUrl)) {
+      validatePwaUrl(installUrlOrBundleUrl, args);
+    }
     await context.installPWA({
       manifestId,
       installUrlOrBundleUrl,
@@ -72,9 +92,9 @@ export const installPwa = defineTool({
       response.appendResponseLine(`Display mode set to: ${displayMode}`);
     }
   },
-});
+}));
 
-export const uninstallPwa = defineTool({
+export const uninstallPwa: ToolFactory = defineTool(() => ({
   name: 'uninstall_pwa',
   description:
     'Uninstalls a Progressive Web App identified by its manifest ID and ' +
@@ -87,6 +107,7 @@ export const uninstallPwa = defineTool({
     manifestId: manifestIdSchema,
   },
   blockedByDialog: false,
+  concurrency: 'exclusive',
   verifyFilesSchema: {},
   handler: async (request, response, context) => {
     const {manifestId} = request.params;
@@ -96,9 +117,9 @@ export const uninstallPwa = defineTool({
     );
     response.setIncludePages(true);
   },
-});
+}));
 
-export const launchPwa = defineTool({
+export const launchPwa: ToolFactory = defineTool((args: ParsedArguments) => ({
   name: 'launch_pwa',
   description:
     'Launches an installed Progressive Web App using its saved display mode. ' +
@@ -118,18 +139,22 @@ export const launchPwa = defineTool({
       ),
   },
   blockedByDialog: false,
+  concurrency: 'exclusive',
   verifyFilesSchema: {},
   handler: async (request, response, context) => {
     const {manifestId, url} = request.params;
+    if (url !== undefined) {
+      validatePwaUrl(url, args);
+    }
     const page = await context.launchPWA({manifestId, url});
     response.appendResponseLine(
       `Launched PWA with manifest ID: ${manifestId} (${page.url()})`,
     );
     response.setIncludePages(true);
   },
-});
+}));
 
-export const getOsAppState = defineTool({
+export const getOsAppState: ToolFactory = defineTool(() => ({
   name: 'get_os_app_state',
   description:
     'Returns the OS integration state (badge count and registered file ' +
@@ -142,6 +167,7 @@ export const getOsAppState = defineTool({
     manifestId: manifestIdSchema,
   },
   blockedByDialog: false,
+  concurrency: 'exclusive',
   verifyFilesSchema: {},
   handler: async (request, response, context) => {
     const {manifestId} = request.params;
@@ -152,4 +178,4 @@ export const getOsAppState = defineTool({
       `File handlers: ${JSON.stringify(state.fileHandlers)}`,
     );
   },
-});
+}));
