@@ -273,6 +273,7 @@ export class HeapSnapshotManager {
                 throw new Error(`Class with ID ${id} not found in heap snapshot`);
             }
             const provider = snapshot.proxy.createNodesProviderForClass(className, filter);
+            await provider.sortAndRewind(new DevTools.HeapSnapshotModel.HeapSnapshotModel.ComparatorConfig('retainedSize', false, 'id', true));
             return await provider.serializeItemsRange(0, Infinity);
         }
         catch (e_6) {

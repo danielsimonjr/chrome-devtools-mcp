@@ -12,7 +12,7 @@
       "name": "chrome-devtools-mcp",
       "source": "./plugin",
       "description": "Reliable automation, in-depth debugging, and performance analysis in Chrome using Chrome DevTools and Puppeteer",
-      "version": "1.14.0"
+      "version": "1.15.0"
     }
   ]
 }

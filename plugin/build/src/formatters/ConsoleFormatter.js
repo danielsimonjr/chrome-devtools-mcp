@@ -25,12 +25,31 @@ function isJsonLike(remoteObject) {
         remoteObject.type !== 'symbol' &&
         remoteObject.type !== 'bigint');
 }
+// An object other than an error or null has an identity, so like DevTools,
+// a message that logs one is never grouped.
+function areArgsEqual(a, b) {
+    return (a.length === b.length &&
+        a.every((arg, i) => {
+            if (arg.type === 'object' &&
+                arg.subtype !== 'error' &&
+                arg.subtype !== 'null') {
+                return false;
+            }
+            const other = b[i];
+            return (arg.type === other.type &&
+                arg.subtype === other.subtype &&
+                arg.value === other.value &&
+                arg.unserializableValue === other.unserializableValue &&
+                arg.description === other.description);
+        }));
+}
 export class ConsoleFormatter {
     #id;
     #type;
     #text;
     #argCount;
     #resolvedArgs;
+    #args;
     #stack;
     #cause;
     #includeStackInConcise;
@@ -41,6 +60,7 @@ export class ConsoleFormatter {
         this.#text = params.text;
         this.#argCount = params.argCount ?? 0;
         this.#resolvedArgs = params.resolvedArgs ?? [];
+        this.#args = params.args ?? [];
         this.#stack = params.stack;
         this.#cause = params.cause;
         this.#includeStackInConcise = params.includeStackInConcise ?? false;
@@ -141,6 +161,7 @@ export class ConsoleFormatter {
             text: msg.text(),
             argCount: resolvedArgs.length || msg.args().length,
             resolvedArgs,
+            args: msg.args().map(arg => arg.remoteObject()),
             stack,
             includeStackInConcise: options.fetchStackTrace,
             isIgnored,
@@ -189,7 +210,7 @@ export class ConsoleFormatter {
         return json;
     }
     /**
-     * Groups consecutive messages with the same type, text, and argument count.
+     * Groups consecutive messages with the same type, text, and arguments.
      * Similar to Chrome DevTools' console grouping behavior.
      */
     static groupConsecutive(messages) {
@@ -201,7 +222,8 @@ export class ConsoleFormatter {
                 msg instanceof ConsoleFormatter &&
                 prev.message.#type === msg.#type &&
                 prev.message.#getText() === msg.#getText() &&
-                prev.message.#argCount === msg.#argCount) {
+                prev.message.#argCount === msg.#argCount &&
+                areArgsEqual(prev.message.#args, msg.#args)) {
                 prev.count++;
             }
             else {

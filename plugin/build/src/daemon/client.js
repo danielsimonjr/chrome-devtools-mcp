@@ -11,7 +11,7 @@ import { PipeTransport } from '../third_party/cli.js';
 import { getErrorMessage } from '../utils/errorHandling.js';
 import { getTempFilePath } from '../utils/files.js';
 import { logger, puppeteerLogger, redactDaemonArgsForLogging, } from '../utils/logger.js';
-import { DAEMON_SCRIPT_PATH, getDaemonPid, getSocketPath, getPidFilePath, isDaemonRunning, } from './utils.js';
+import { DAEMON_SCRIPT_PATH, IS_WINDOWS, assertSecureRuntimeDir, assertSecureSocketPath, getDaemonPid, getSocketPath, getPidFilePath, isDaemonRunning, } from './utils.js';
 const FILE_TIMEOUT = 10_000;
 const READY_CHECK_INTERVAL = 100;
 const READY_CHECK_COMMAND_TIMEOUT = 1_000;
@@ -20,11 +20,15 @@ function delay(ms) {
         setTimeout(resolve, ms);
     });
 }
-async function waitFor(check, timeoutMessage) {
+async function waitFor(check, timeoutMessage, getStartupError) {
     const deadline = Date.now() + FILE_TIMEOUT;
     while (Date.now() < deadline) {
         if (check()) {
             return;
+        }
+        const startupError = getStartupError?.();
+        if (startupError) {
+            throw startupError;
         }
         const timeLeft = deadline - Date.now();
         if (timeLeft > 0) {
@@ -39,7 +43,7 @@ async function waitFor(check, timeoutMessage) {
 /**
  * Waits for a file to be created and populated.
  */
-async function waitForFile(filePath) {
+async function waitForFile(filePath, getStartupError) {
     await waitFor(() => {
         if (!fs.existsSync(filePath)) {
             return false;
@@ -50,9 +54,9 @@ async function waitForFile(filePath) {
         catch {
             return false;
         }
-    }, `Timeout: file ${filePath} not found within ${FILE_TIMEOUT}ms`);
+    }, `Timeout: file ${filePath} not found within ${FILE_TIMEOUT}ms`, getStartupError);
 }
-async function waitForDaemonReady(sessionId) {
+async function waitForDaemonReady(sessionId, getStartupError) {
     const deadline = Date.now() + FILE_TIMEOUT;
     let lastError;
     while (Date.now() < deadline) {
@@ -65,6 +69,13 @@ async function waitForDaemonReady(sessionId) {
         }
         catch (error) {
             lastError = error;
+        }
+        // When two callers start the same session, the second daemon exits
+        // because the first one is running, and the caller should wait for that
+        // one to become ready.
+        const startupError = getStartupError?.();
+        if (startupError && !isDaemonRunning(sessionId)) {
+            throw startupError;
         }
         const timeLeft = deadline - Date.now();
         if (timeLeft > 0) {
@@ -81,12 +92,9 @@ export async function startDaemon(mcpArgs = [], sessionId) {
     }
     const pidFilePath = getPidFilePath(sessionId);
     if (fs.existsSync(pidFilePath)) {
-        if (process.platform !== 'win32') {
-            const pidDir = path.dirname(pidFilePath);
-            if (fs.lstatSync(pidDir).isSymbolicLink() ||
-                fs.lstatSync(pidFilePath).isSymbolicLink()) {
-                throw new Error(`Refusing to remove daemon PID file through a symbolic link: ${pidFilePath}`);
-            }
+        assertSecureRuntimeDir(path.dirname(pidFilePath));
+        if (!IS_WINDOWS && fs.lstatSync(pidFilePath).isSymbolicLink()) {
+            throw new Error(`Refusing to remove daemon PID file through a symbolic link: ${pidFilePath}`);
         }
         fs.unlinkSync(pidFilePath);
     }
@@ -99,8 +107,21 @@ export async function startDaemon(mcpArgs = [], sessionId) {
         windowsHide: true,
     });
     child.unref();
-    await waitForFile(pidFilePath);
-    await waitForDaemonReady(sessionId);
+    // The daemon's stdio is ignored, so a daemon that fails during startup (for
+    // example, a socket path it cannot bind) would otherwise only surface as a
+    // timeout waiting for a PID file it has already removed.
+    let startupError;
+    const onExit = (code, signal) => {
+        startupError = new Error(`Daemon exited (${signal ? `signal ${signal}` : `exit code ${code}`}) before it was ready.`);
+    };
+    child.once('exit', onExit);
+    try {
+        await waitForFile(pidFilePath, () => startupError);
+        await waitForDaemonReady(sessionId, () => startupError);
+    }
+    finally {
+        child.off('exit', onExit);
+    }
 }
 const SEND_COMMAND_TIMEOUT = 60_000; // ms
 const MAX_TIMER_DELAY_MS = 2 ** 31 - 1;
@@ -127,6 +148,7 @@ export async function sendCommand(command, sessionId, timeout = getCommandRespon
         throw new Error('Daemon is not running.');
     }
     const socketPath = getSocketPath(sessionId);
+    assertSecureSocketPath(socketPath);
     const socket = net.createConnection({
         path: socketPath,
     });
@@ -156,6 +178,23 @@ export async function sendCommand(command, sessionId, timeout = getCommandRespon
         transport.send(JSON.stringify(command));
     });
 }
+function removePidFileSafely(pidFilePath) {
+    try {
+        assertSecureRuntimeDir(path.dirname(pidFilePath));
+    }
+    catch (error) {
+        if (error instanceof Error && 'code' in error && error.code === 'ENOENT') {
+            return;
+        }
+        throw error;
+    }
+    try {
+        fs.unlinkSync(pidFilePath);
+    }
+    catch {
+        // Ignore if file already removed.
+    }
+}
 export async function stopDaemon(sessionId) {
     if (!isDaemonRunning(sessionId)) {
         logger?.('Daemon is not running');
@@ -179,7 +218,6 @@ export async function stopDaemon(sessionId) {
     }
     try {
         await waitFor(() => !isDaemonRunning(sessionId), `Timeout: daemon (pid ${pid}) did not exit within ${FILE_TIMEOUT}ms`);
-        fs.rmSync(pidFilePath, { force: true });
     }
     catch (error) {
         if (pid) {
@@ -194,16 +232,13 @@ export async function stopDaemon(sessionId) {
                 }
             }
         }
-        try {
-            fs.unlinkSync(pidFilePath);
-        }
-        catch {
-            // Ignore if file already removed.
-        }
+        removePidFileSafely(pidFilePath);
         if (isDaemonRunning(sessionId)) {
             throw error;
         }
+        return;
     }
+    removePidFileSafely(pidFilePath);
 }
 export async function verifyDaemonVersion(sessionId, cliVersion) {
     if (!isDaemonRunning(sessionId)) {

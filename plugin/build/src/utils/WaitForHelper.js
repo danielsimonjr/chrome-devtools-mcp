@@ -319,7 +319,10 @@ export class WaitForHelper {
         const urlAfterAction = this.#page.url();
         return {
             ...(urlAfterAction !== this.#initialUrl || this.#loadedNewDocument
-                ? { navigatedToUrl: urlAfterAction }
+                ? {
+                    navigatedToUrl: urlAfterAction,
+                    sameDocument: !this.#loadedNewDocument,
+                }
                 : {}),
             dialogHandled: this.#dialogHandled,
             ...(this.#openedPages.size ? { openedPages: this.#openedPages } : {}),

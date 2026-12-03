@@ -450,7 +450,7 @@ the full license text.
 
 Name: @puppeteer/browsers
 URL: https://github.com/puppeteer/puppeteer/tree/main/packages/browsers
-Version: 3.2.7
+Version: 3.3.1
 License: Apache-2.0
 
 -------------------- DEPENDENCY DIVIDER --------------------
@@ -746,7 +746,7 @@ SOFTWARE.
 
 Name: puppeteer-core
 URL: https://github.com/puppeteer/puppeteer/tree/main/packages/puppeteer-core
-Version: 25.18.1
+Version: 26.0.0
 License: Apache-2.0
 
 -------------------- DEPENDENCY DIVIDER --------------------
@@ -869,7 +869,7 @@ THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR IMPLI
 
 Name: ws
 URL: https://github.com/websockets/ws
-Version: 8.22.1
+Version: 8.23.0
 License: MIT
 
 Copyright (c) 2011 Einar Otto Stangvik <einaros@gmail.com>
@@ -1003,7 +1003,7 @@ SOFTWARE.
 
 Name: devtools-frontend
 URL: https://github.com/ChromeDevTools/devtools-frontend
-Version: 1105faa27fdd013695baa39243148f3a2eb65f86
+Version: c2aab216bc28dddab9da2daf689c5888dd395bb9
 License: Apache-2.0
 
 // Copyright 2014 The Chromium Authors

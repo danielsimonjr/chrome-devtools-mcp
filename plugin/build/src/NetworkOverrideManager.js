@@ -60,6 +60,7 @@ import { URLPattern } from './third_party/cli.js';
 import { fetchWithValidatedRedirects, getRedirectHeaders, validateNetworkUrl, } from './utils/network.js';
 import { Mutex } from './third_party/index.js';
 import { logger, redactUrlForLogging } from './utils/logger.js';
+import { getFilterableResourceType } from './utils/resourceType.js';
 const DEFAULT_URL_PATTERN = '*://*:*/*';
 const CONTENT_TYPES = {
     '.css': 'text/css; charset=utf-8',
@@ -317,7 +318,7 @@ export class NetworkOverrideManager {
                 continue;
             }
             if (override.resourceType &&
-                override.resourceType !== request.resourceType()) {
+                override.resourceType !== getFilterableResourceType(request)) {
                 continue;
             }
             return override;

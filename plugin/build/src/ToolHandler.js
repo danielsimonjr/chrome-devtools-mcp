@@ -477,7 +477,9 @@ export class ToolHandler {
                 if (response.error) {
                     result.isError = true;
                 }
-                success = true;
+                else {
+                    success = true;
+                }
                 if (this.#config.resolved.experimentalStructuredContent) {
                     result.structuredContent = structuredContent;
                 }

@@ -6,6 +6,6 @@
   "semver": "7.8.6",
   "yargs": "18.2.0",
   "zod": "4.6.7",
-  "puppeteer-core": "25.18.1",
-  "https://github.com/ChromeDevTools/devtools-frontend": "1105faa27fdd013695baa39243148f3a2eb65f86"
+  "puppeteer-core": "26.0.0",
+  "https://github.com/ChromeDevTools/devtools-frontend": "c2aab216bc28dddab9da2daf689c5888dd395bb9"
 }
