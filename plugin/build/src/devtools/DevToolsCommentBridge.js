@@ -84,11 +84,16 @@ export class DevToolsCommentBridge {
         this.#attachedPages.add(devtoolsPage);
         return true;
     }
-    async getComments(devtoolsPage) {
-        return await devtoolsPage.evaluate(() => {
+    /**
+     * Returns the comment threads sent to the agent. With
+     * `includeTransmitted`, also returns open threads that an earlier call
+     * already returned.
+     */
+    async getComments(devtoolsPage, options) {
+        return await devtoolsPage.evaluate((threadsOptions) => {
             window.universe?.cd4aBridge?.setAgentAttached(true);
-            return window.universe?.cd4aBridge?.getCommentThreads() ?? [];
-        });
+            return (window.universe?.cd4aBridge?.getCommentThreads(threadsOptions) ?? []);
+        }, options);
     }
     /**
      * Resolves `true` on the next debounced comment event, or `false` when

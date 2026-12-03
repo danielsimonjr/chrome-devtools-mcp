@@ -4,11 +4,37 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 import { readFileSync } from 'node:fs';
+import path from 'node:path';
 import { yargs, hideBin, } from '../third_party/cli.js';
 import { getErrorMessage } from '../utils/errorHandling.js';
 import { ConfigLocator } from './ConfigLocator.js';
 import { mcpOptions, CLI_EXAMPLES, stripYargsPositionalArgs, withoutDefaults, } from './mcp-options.js';
 import { ServerConfig } from './ServerConfig.js';
+function isLocalNodeModulesScript(scriptPath, cwd) {
+    const isWindows = process.platform === 'win32';
+    const pathApi = isWindows ? path.win32 : path.posix;
+    const resolvedCwd = pathApi.resolve(cwd);
+    const resolvedScript = pathApi.resolve(resolvedCwd, scriptPath);
+    const targetScript = isWindows
+        ? resolvedScript.toLowerCase()
+        : resolvedScript;
+    const binPrefix = `.bin${pathApi.sep}`;
+    const pkgPrefix = `chrome-devtools-mcp${pathApi.sep}`;
+    let dir = resolvedCwd;
+    let parent = '';
+    while (dir !== parent) {
+        const nodeModulesDir = pathApi.join(dir, 'node_modules');
+        const base = isWindows ? nodeModulesDir.toLowerCase() : nodeModulesDir;
+        const rel = pathApi.relative(base, targetScript);
+        if (!pathApi.isAbsolute(rel) &&
+            (rel.startsWith(binPrefix) || rel.startsWith(pkgPrefix))) {
+            return true;
+        }
+        parent = dir;
+        dir = pathApi.dirname(dir);
+    }
+    return false;
+}
 function isPlainObject(value) {
     return typeof value === 'object' && value !== null && !Array.isArray(value);
 }
@@ -37,7 +63,7 @@ export class ConfigParser {
     buildCliParser(options = mcpOptions) {
         const yargsInstance = yargs(hideBin(this.argv));
         return yargsInstance
-            .scriptName('npx chrome-devtools-mcp@latest')
+            .scriptName(this.#resolveScriptName())
             .parserConfiguration({
             'strip-aliased': true,
             'strip-dashed': true,
@@ -157,6 +183,26 @@ export class ConfigParser {
         });
         this.#usageStatisticsNoticeShown = true;
         return config;
+    }
+    #resolveScriptName() {
+        if (this.argv.length < 2 || !this.argv[1]) {
+            return 'chrome-devtools-mcp';
+        }
+        const scriptPath = this.argv[1];
+        if (/[/\\]_npx[/\\]/.test(scriptPath)) {
+            return 'npx chrome-devtools-mcp@latest';
+        }
+        let cwd;
+        try {
+            cwd = process.cwd();
+        }
+        catch {
+            return 'chrome-devtools-mcp';
+        }
+        if (isLocalNodeModulesScript(scriptPath, cwd)) {
+            return 'npx chrome-devtools-mcp';
+        }
+        return 'chrome-devtools-mcp';
     }
 }
 //# sourceMappingURL=ConfigParser.js.map

@@ -63,7 +63,6 @@ import { ConfigWatcher } from './config/ConfigWatcher.js';
 import { DEFAULT_FILESYSTEM_ROOT, } from './config/mcp-options.js';
 import { ServerConfig } from './config/ServerConfig.js';
 import { loadIssueDescriptions } from './devtools/issueDescriptions.js';
-import { McpContext } from './McpContext.js';
 import { HeapSnapshotManager } from './processors/HeapSnapshotManager.js';
 import { ClearcutLogger } from './telemetry/ClearcutLogger.js';
 import { FilePersistence } from './telemetry/persistence.js';
@@ -71,7 +70,9 @@ import { McpServer as SdkMcpServer, ProtocolError, ProtocolErrorCode, } from './
 import { ToolHandler } from './ToolHandler.js';
 import { createTools } from './tools/tools.js';
 import { logCruxDisclaimer } from './utils/disclaimers.js';
+import { parseDurationMs } from './utils/duration.js';
 import { getErrorMessage } from './utils/errorHandling.js';
+import { IdleTimer } from './utils/IdleTimer.js';
 import { logger } from './utils/logger.js';
 import { TaskRunner } from './utils/TaskRunner.js';
 import { VERSION } from './version.js';
@@ -89,6 +90,8 @@ export class McpServer {
     #config;
     #browserManager;
     #context;
+    #contextPromise;
+    #closed = false;
     /** Runs every tool call and config reload. */
     #taskRunner = new TaskRunner();
     #heapSnapshotManager = new HeapSnapshotManager(this.#taskRunner);
@@ -105,11 +108,21 @@ export class McpServer {
      */
     #initialRoots;
     #configWatcher;
+    #idleTimer;
+    #idleCloseAbortController;
     #tools = new Map();
     constructor(config, options) {
         this.#config = config;
         this.#browserManager = options.browserManager;
         const serverArgs = this.#config.resolved;
+        if (serverArgs.idleTimeout !== undefined) {
+            this.#idleTimer = new IdleTimer({
+                timeoutMs: parseDurationMs('idleTimeout', serverArgs.idleTimeout),
+                onIdle: () => {
+                    void this.#closeIdleBrowser();
+                },
+            });
+        }
         if (serverArgs.usageStatistics) {
             ClearcutLogger.initialize({
                 persistence: new FilePersistence(),
@@ -129,13 +142,6 @@ export class McpServer {
             // Enabling or updating many tools at once sends a single notification.
             debouncedNotificationMethods: ['notifications/tools/list_changed'],
         });
-        this.#context = McpContext.create(logger, {
-            config: this.#config,
-            heapSnapshotManager: this.#heapSnapshotManager,
-            taskRunner: this.#taskRunner,
-            getBrowser: () => this.#browserManager.ensureBrowser(),
-        });
-        this.#context.setRoots(this.#combinedRoots());
         this.server.server.setRequestHandler('logging/setLevel', () => {
             return {};
         });
@@ -179,7 +185,7 @@ export class McpServer {
                 isError: true,
             };
         }
-        return await toolHandler.handle(args);
+        return await this.#handleToolCall(toolHandler, args);
     }
     /**
      * Applies a new config to the running server. Only reloadable options are
@@ -230,8 +236,10 @@ export class McpServer {
         if (!previousArgs.performanceCrux || previousArgs.slim) {
             logCruxDisclaimer(nextArgs);
         }
-        this.#context.setRoots(this.#combinedRoots());
-        await this.#context.onConfigChanged(previousArgs);
+        if (this.#context) {
+            this.#context.setRoots(this.#combinedRoots());
+            await this.#context.onConfigChanged(previousArgs);
+        }
     }
     /**
      * Watches the config file and applies its changes to the running server.
@@ -296,10 +304,13 @@ export class McpServer {
      * Closes the MCP connection and disposes internal context/listeners.
      */
     async close() {
+        this.#closed = true;
+        this.#idleCloseAbortController?.abort();
+        this.#idleTimer?.dispose();
         this.#configWatcher?.dispose();
         this.#configWatcher = undefined;
         try {
-            this.#context.dispose();
+            this.#context?.dispose();
         }
         catch (err) {
             logger?.('Failed to dispose context', err);
@@ -320,16 +331,15 @@ export class McpServer {
     }
     static async from(config, options) {
         const server = new McpServer(config, options);
-        await server.#init();
+        server.#init();
         return server;
     }
-    async #init() {
+    #init() {
         // Tool definitions take a ParsedArguments snapshot; reload recreates them.
         for (const tool of createTools(this.#config.resolved)) {
             this.#registerTool(tool);
         }
         this.#setToolCallRequestHandler();
-        await loadIssueDescriptions();
     }
     #combinedRoots() {
         const serverArgs = this.#config.resolved;
@@ -358,11 +368,48 @@ export class McpServer {
         try {
             const result = await this.server.server.request({ method: 'roots/list' }, timeout === undefined ? undefined : { timeout });
             this.#lastClientRoots = result.roots;
-            this.#context.setRoots(this.#combinedRoots());
+            this.#context?.setRoots(this.#combinedRoots());
         }
         catch (e) {
             logger?.('Failed to list roots', e);
         }
+    }
+    #ensureContext() {
+        if (this.#closed) {
+            return Promise.reject(new Error('MCP server is closed'));
+        }
+        if (this.#context) {
+            return Promise.resolve(this.#context);
+        }
+        this.#contextPromise ??= Promise.all([
+            import('./McpContext.js'),
+            loadIssueDescriptions(),
+        ])
+            .then(([mcpContextModule]) => {
+            const context = mcpContextModule.McpContext.create(logger, {
+                config: this.#config,
+                heapSnapshotManager: this.#heapSnapshotManager,
+                taskRunner: this.#taskRunner,
+                getBrowser: () => this.#browserManager.ensureBrowser(),
+            });
+            if (this.#closed) {
+                try {
+                    context.dispose();
+                }
+                catch (err) {
+                    logger?.('Failed to dispose context', err);
+                }
+                throw new Error('MCP server is closed');
+            }
+            context.setRoots(this.#combinedRoots());
+            this.#context = context;
+            return context;
+        })
+            .catch((err) => {
+            this.#contextPromise = undefined;
+            throw err;
+        });
+        return this.#contextPromise;
     }
     async #getContext() {
         if (this.#lastClientRoots === undefined) {
@@ -371,7 +418,57 @@ export class McpServer {
             this.#initialRoots ??= this.#updateRoots(ROOTS_REQUEST_TIMEOUT);
             await this.#initialRoots;
         }
-        return this.#context;
+        return await this.#ensureContext();
+    }
+    #handleToolCall(handler, args, options) {
+        this.#idleCloseAbortController?.abort();
+        const idleTimer = this.#idleTimer;
+        if (!idleTimer) {
+            return handler.handle(args, options);
+        }
+        return idleTimer.track(() => handler.handle(args, options));
+    }
+    async #closeIdleBrowser() {
+        if (this.#closed || this.#idleTimer?.hasActiveWork) {
+            return;
+        }
+        const controller = new AbortController();
+        this.#idleCloseAbortController = controller;
+        try {
+            const env_3 = { stack: [], error: void 0, hasError: false };
+            try {
+                const guard = __addDisposableResource(env_3, await this.#taskRunner.pause(controller.signal), false);
+                this.#idleCloseAbortController = undefined;
+                if (this.#closed ||
+                    controller.signal.aborted ||
+                    this.#idleTimer?.hasActiveWork) {
+                    return;
+                }
+                if (this.#context) {
+                    await this.#context.releaseScreencasts('the browser was idle');
+                    await this.#context.releasePerformanceTrace('the browser was idle');
+                    this.#context.onBrowserClosed();
+                }
+                await this.#browserManager.close();
+            }
+            catch (e_3) {
+                env_3.error = e_3;
+                env_3.hasError = true;
+            }
+            finally {
+                __disposeResources(env_3);
+            }
+        }
+        catch (err) {
+            if (!controller.signal.aborted) {
+                logger?.('Failed to close idle browser', err);
+            }
+        }
+        finally {
+            if (this.#idleCloseAbortController === controller) {
+                this.#idleCloseAbortController = undefined;
+            }
+        }
     }
     #createToolHandler(tool) {
         return new ToolHandler(tool, this.#config, () => this.#getContext(), () => this.#browserManager.abandonPendingAttempt());
@@ -386,7 +483,7 @@ export class McpServer {
             if (!entry) {
                 throw new ProtocolError(ProtocolErrorCode.InvalidParams, `Tool ${request.params.name} not found`);
             }
-            const result = await entry.handler.handle(request.params.arguments, {
+            const result = await this.#handleToolCall(entry.handler, request.params.arguments, {
                 viaMcp: true,
                 signal: ctx.mcpReq.signal,
             });
@@ -399,7 +496,7 @@ export class McpServer {
             description: tool.description,
             inputSchema: handler.registeredInputSchema,
             annotations: tool.annotations,
-        }, args => handler.handle(args));
+        }, args => this.#handleToolCall(handler, args));
         if (handler.disabled) {
             registeredTool.disable();
         }

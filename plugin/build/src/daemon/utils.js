@@ -12,6 +12,16 @@ import { logger } from '../utils/logger.js';
 export const DAEMON_SCRIPT_PATH = path.join(import.meta.dirname, 'daemon.js');
 const APP_NAME = 'chrome-devtools-mcp';
 export const DAEMON_CLIENT_NAME = 'chrome-devtools-cli-daemon';
+export const SESSION_ID_ENV_VAR = 'CHROME_DEVTOOLS_SESSION_ID';
+// Undocumented name that older agent integrations still set.
+const LEGACY_SESSION_ID_ENV_VAR = 'CD4A_INTERNAL_DAEMON_SESSION_ID';
+/**
+ * Returns the default for `--sessionId`: `CHROME_DEVTOOLS_SESSION_ID`, then
+ * the legacy variable, then the default session (empty string).
+ */
+export function getDefaultSessionId(env) {
+    return env[SESSION_ID_ENV_VAR] || env[LEGACY_SESSION_ID_ENV_VAR] || '';
+}
 export function assertValidSessionId(sessionId) {
     if (!sessionId) {
         return;
@@ -58,27 +68,158 @@ export function getPidFilePath(sessionId) {
     const runtimeDir = getRuntimeHome(sessionId);
     return path.join(runtimeDir, 'daemon.pid');
 }
-export function getDaemonPid(sessionId) {
-    assertValidSessionId(sessionId);
-    try {
-        const pidFile = getPidFilePath(sessionId);
-        logger?.(`Daemon pid file ${pidFile} sessionId=${sessionId}`);
-        if (!fs.existsSync(pidFile)) {
-            return null;
-        }
-        const pidContent = fs.readFileSync(pidFile, 'utf-8');
-        const pid = parseInt(pidContent.trim(), 10);
-        logger?.(`Daemon pid: ${pid}`);
-        if (isNaN(pid)) {
-            return null;
-        }
-        return pid;
+function isEnoent(error) {
+    return error instanceof Error && 'code' in error && error.code === 'ENOENT';
+}
+function assertSecurePathStats({ label, filePath, stats, expectedType, forbiddenModeMask = 0, }) {
+    const currentUserUid = os.userInfo().uid;
+    if (stats.isSymbolicLink()) {
+        throw new Error(`${label} ${filePath} must not be a symbolic link. Possible tampering.`);
     }
-    catch {
-        return null;
+    if (expectedType === 'directory' && !stats.isDirectory()) {
+        throw new Error(`${label} ${filePath} is not a directory. Possible tampering.`);
+    }
+    if (expectedType === 'file' && !stats.isFile()) {
+        throw new Error(`${label} ${filePath} is not a regular file. Possible tampering.`);
+    }
+    if (expectedType === 'socket' && !stats.isSocket()) {
+        throw new Error(`${label} ${filePath} is not a Unix socket. Possible tampering.`);
+    }
+    if (stats.uid !== currentUserUid) {
+        throw new Error(`${label} ${filePath} is not owned by the current user (Expected: ${currentUserUid}, Found: ${stats.uid}). Possible tampering.`);
+    }
+    if (forbiddenModeMask && (stats.mode & forbiddenModeMask) !== 0) {
+        const restriction = expectedType === 'directory' ? 'accessible' : 'writable';
+        throw new Error(`${label} ${filePath} has insecure permissions (Mode: ${stats.mode.toString(8)}). It should not be ${restriction} by group or others.`);
     }
 }
+export function assertSecureRuntimeDir(dirPath) {
+    if (IS_WINDOWS) {
+        return;
+    }
+    assertSecurePathStats({
+        label: 'Runtime directory',
+        filePath: dirPath,
+        stats: fs.lstatSync(dirPath),
+        expectedType: 'directory',
+        forbiddenModeMask: 0o077,
+    });
+}
+export function assertSecureSocketPath(socketPath) {
+    if (IS_WINDOWS) {
+        return;
+    }
+    assertSecureRuntimeDir(path.dirname(socketPath));
+    assertSecurePathStats({
+        label: 'Daemon socket',
+        filePath: socketPath,
+        stats: fs.lstatSync(socketPath),
+        expectedType: 'socket',
+    });
+}
+function readPidFile(pidFile) {
+    if (IS_WINDOWS) {
+        try {
+            return fs.readFileSync(pidFile, 'utf-8');
+        }
+        catch (error) {
+            if (isEnoent(error)) {
+                return null;
+            }
+            throw error;
+        }
+    }
+    try {
+        assertSecureRuntimeDir(path.dirname(pidFile));
+    }
+    catch (error) {
+        if (isEnoent(error)) {
+            return null;
+        }
+        throw error;
+    }
+    let lstats;
+    try {
+        lstats = fs.lstatSync(pidFile);
+    }
+    catch (error) {
+        if (isEnoent(error)) {
+            return null;
+        }
+        throw error;
+    }
+    const pidForbiddenModeMask = fs.constants.S_IWGRP | fs.constants.S_IWOTH;
+    assertSecurePathStats({
+        label: 'Daemon PID file',
+        filePath: pidFile,
+        stats: lstats,
+        expectedType: 'file',
+        forbiddenModeMask: pidForbiddenModeMask,
+    });
+    let fd = -1;
+    try {
+        fd = fs.openSync(pidFile, fs.constants.O_RDONLY | fs.constants.O_NOFOLLOW);
+        assertSecurePathStats({
+            label: 'Daemon PID file',
+            filePath: pidFile,
+            stats: fs.fstatSync(fd),
+            expectedType: 'file',
+            forbiddenModeMask: pidForbiddenModeMask,
+        });
+        return fs.readFileSync(fd, 'utf-8');
+    }
+    catch (error) {
+        if (isEnoent(error)) {
+            return null;
+        }
+        throw error;
+    }
+    finally {
+        if (fd !== -1) {
+            fs.closeSync(fd);
+        }
+    }
+}
+export function getDaemonPid(sessionId) {
+    assertValidSessionId(sessionId);
+    const pidFile = getPidFilePath(sessionId);
+    logger?.(`Daemon pid file ${pidFile} sessionId=${sessionId}`);
+    const pidContent = readPidFile(pidFile);
+    if (pidContent === null) {
+        return null;
+    }
+    const pid = parseInt(pidContent.trim(), 10);
+    logger?.(`Daemon pid: ${pid}`);
+    if (isNaN(pid)) {
+        return null;
+    }
+    return pid;
+}
 const verifiedDaemonPids = new Map();
+const WINDOWS_PIPE_ROOT = '\\\\.\\pipe\\';
+function hasWindowsDaemonPipe(sessionId) {
+    const socketPath = getSocketPath(sessionId);
+    const pipeName = socketPath.startsWith(WINDOWS_PIPE_ROOT)
+        ? socketPath.slice(WINDOWS_PIPE_ROOT.length)
+        : socketPath;
+    try {
+        const dir = fs.opendirSync(WINDOWS_PIPE_ROOT);
+        try {
+            for (let entry = dir.readSync(); entry !== null; entry = dir.readSync()) {
+                if (entry.name === pipeName) {
+                    return true;
+                }
+            }
+        }
+        finally {
+            dir.closeSync();
+        }
+    }
+    catch {
+        // Fall back to command line inspection if the pipe list cannot be read.
+    }
+    return false;
+}
 function getProcessCommandLine(pid) {
     if (process.platform === 'linux' && fs.existsSync('/proc')) {
         return fs
@@ -102,10 +243,14 @@ function getProcessCommandLine(pid) {
         stdio: ['ignore', 'pipe', 'ignore'],
     });
 }
-function isDaemonProcess(pid) {
+function isDaemonProcess(pid, sessionId) {
     const cached = verifiedDaemonPids.get(pid);
     if (cached !== undefined) {
         return cached;
+    }
+    if (IS_WINDOWS && hasWindowsDaemonPipe(sessionId)) {
+        verifiedDaemonPids.set(pid, true);
+        return true;
     }
     try {
         const commandLine = getProcessCommandLine(pid).trim();
@@ -124,11 +269,11 @@ export function isDaemonRunning(sessionId) {
     if (pid) {
         try {
             process.kill(pid, 0);
-            return isDaemonProcess(pid);
+            return isDaemonProcess(pid, sessionId);
         }
         catch (error) {
             if (error instanceof Error && 'code' in error && error.code === 'EPERM') {
-                return isDaemonProcess(pid);
+                return isDaemonProcess(pid, sessionId);
             }
             // Process is dead, stale PID file. Proceed with startup.
             verifiedDaemonPids.delete(pid);
