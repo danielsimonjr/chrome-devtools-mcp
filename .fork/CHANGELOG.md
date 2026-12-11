@@ -7,6 +7,8 @@ and release-please rewrites it on every release, so a fork entry there conflicts
 
 ### Changed
 
+- The sync workflow starts the bundle check on the sync branch, so a sync pull request shows its
+  check result. A pull request opened with the workflow token starts no workflow.
 - Sync to upstream 1.14.0 (from 1.8.1). The fork version now equals the upstream version.
 - **The plugin is built from upstream's GN release build.** Upstream 1.13.0 removed the rollup
   bundle, so `npm run bundle` and `npm run plugin:sync` are gone. `npm run sync` and

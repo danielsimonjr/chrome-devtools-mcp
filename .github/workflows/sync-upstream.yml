@@ -22,6 +22,8 @@ on:
 permissions:
   contents: write
   pull-requests: write
+  # To start the bundle check on the sync branch.
+  actions: write
 
 jobs:
   sync:
@@ -211,3 +213,8 @@ jobs:
             --head "sync/${NEW}" \
             --title "chore(fork): sync to upstream ${NEW}" \
             --body-file /tmp/body.md
+          # A PR opened with the workflow token starts no workflow. Start the bundle check
+          # on the sync branch: its result attaches to the head commit, so the PR shows it.
+          gh workflow run fork-bundle-check.yml \
+            --repo "${GITHUB_REPOSITORY}" \
+            --ref "sync/${NEW}"
