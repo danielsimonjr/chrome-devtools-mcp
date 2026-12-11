@@ -19,6 +19,9 @@ export function saveLogsToFile(fileName) {
     return logFile;
 }
 export function flushLogs(logFile, timeoutMs = 2000) {
+    if (logFileStream === logFile) {
+        logFileStream = undefined;
+    }
     return new Promise((resolve, reject) => {
         const timeout = setTimeout(reject, timeoutMs);
         logFile.end(() => {
@@ -69,6 +72,9 @@ export function redactUrlForLogging(value) {
         return '[REDACTED]';
     }
 }
+function redactHeadersForLogging(headers) {
+    return Object.fromEntries(Object.keys(headers).map(name => [name, '[REDACTED]']));
+}
 /**
  * Return a redacted copy of the Puppeteer connection options for logging.
  * Keep the actual headers and connection URLs intact for Puppeteer.
@@ -77,8 +83,14 @@ export function redactConnectOptionsForLogging(options) {
     return {
         ...options,
         ...(options.headers
+            ? { headers: redactHeadersForLogging(options.headers) }
+            : {}),
+        ...(options.wsOptions?.headers
             ? {
-                headers: Object.fromEntries(Object.keys(options.headers).map(name => [name, '[REDACTED]'])),
+                wsOptions: {
+                    ...options.wsOptions,
+                    headers: redactHeadersForLogging(options.wsOptions.headers),
+                },
             }
             : {}),
         ...(options.browserWSEndpoint

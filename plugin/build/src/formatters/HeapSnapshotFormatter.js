@@ -5,7 +5,7 @@
  */
 import { DevTools } from '../third_party/browser.js';
 import { truncateText } from '../utils/text.js';
-import { HEAP_SNAPSHOT_MAX_NAME_LENGTH } from './constants.js';
+import { DEFAULT_MAX_NODE_IDS, HEAP_SNAPSHOT_MAX_NAME_LENGTH, } from './constants.js';
 const { formatBytesToKb } = DevTools.I18n.ByteUtilities;
 /**
  * Renders a name for single-line output: the name is truncated to
@@ -104,14 +104,24 @@ export class HeapSnapshotFormatter {
         }
         return lines.join('\n');
     }
+    static summarizeDuplicateStrings(groups, maxNodeIds = DEFAULT_MAX_NODE_IDS) {
+        return groups.map(group => ({
+            ...group,
+            nodes: group.nodes.slice(0, maxNodeIds),
+            omittedNodeIds: Math.max(0, group.nodes.length - maxNodeIds),
+        }));
+    }
     static formatDuplicateStrings(groups, options) {
         const lines = [];
         lines.push('value,count,totalSelfSize,totalRetainedSize,truncated,nodeIds');
         for (const group of groups) {
             const nodeIds = group.nodes.map(n => `@${n.id}`).join(' ');
+            const omitted = group.omittedNodeIds
+                ? ` (+${group.omittedNodeIds} omitted)`
+                : '';
             const truncated = group.truncated ?? false;
             const displayValue = truncateValue(group.value, options.maxNameLength);
-            lines.push(`${JSON.stringify(displayValue)},${group.count},${formatBytesToKb(group.totalSelfSize)},${formatBytesToKb(group.totalRetainedSize)},${truncated},${nodeIds}`);
+            lines.push(`${JSON.stringify(displayValue)},${group.count},${formatBytesToKb(group.totalSelfSize)},${formatBytesToKb(group.totalRetainedSize)},${truncated},${nodeIds}${omitted}`);
         }
         return lines.join('\n');
     }

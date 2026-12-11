@@ -99,7 +99,6 @@ export async function createTargetUniverse(session, options) {
             syncedStorage: settingStorage,
             globalStorage: settingStorage,
             localStorage: settingStorage,
-            settingRegistrations: DevTools.Common.SettingRegistration.getRegisteredSettings(),
         },
         overrideAutoStartModels: new Set([DevTools.DebuggerModel]),
         hostConfig: {},

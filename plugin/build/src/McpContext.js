@@ -105,6 +105,13 @@ const FEATURE_CONTROLLERS = [
         onDisable: context => context.releaseDevToolsComments(),
     },
 ];
+function getTargetSubtype(target) {
+    if ('subtype' in target && typeof target.subtype === 'function') {
+        const subtype = target.subtype();
+        return typeof subtype === 'string' ? subtype : undefined;
+    }
+    return undefined;
+}
 // Page ids are handed out from a process-wide counter so they stay unique
 // across all contexts, in particular across browser reconnects. An id issued
 // before a reconnect then fails to resolve instead of hitting an unrelated
@@ -227,10 +234,9 @@ export class McpContext {
         }
     }
     /**
-     * Stops and saves active screencast recordings across all pages when
-     * screencast tools are disabled.
+     * Stops and saves active screencast recordings across all pages.
      */
-    async releaseScreencasts() {
+    async releaseScreencasts(reason = 'screencast tools were disabled') {
         for (const mcpPage of this.#allMcpPages()) {
             const screenRecorderData = mcpPage.getScreenRecorder();
             if (!screenRecorderData) {
@@ -240,7 +246,7 @@ export class McpContext {
             mcpPage.setScreenRecorder(null);
             try {
                 await recorder.stop();
-                this.logger?.(`The screencast recording was stopped and saved to ${filePath} because screencast tools were disabled.`);
+                this.logger?.(`The screencast recording was stopped and saved to ${filePath} because ${reason}.`);
             }
             catch (err) {
                 this.logger?.('Failed to stop the screencast recording', err);
@@ -257,10 +263,9 @@ export class McpContext {
         }
     }
     /**
-     * Discards recorded performance traces and stops any running trace when
-     * performance tools are disabled.
+     * Discards recorded performance traces and stops any running trace.
      */
-    async releasePerformanceTrace() {
+    async releasePerformanceTrace(reason = 'performance tools were disabled') {
         this.#traceResults = [];
         for (const mcpPage of this.#allMcpPages()) {
             if (!mcpPage.isRunningPerformanceTrace()) {
@@ -273,7 +278,7 @@ export class McpContext {
             catch (err) {
                 this.logger?.('Failed to stop the performance trace', err);
             }
-            this.logger?.('The running performance trace was discarded because performance tools were disabled.');
+            this.logger?.(`The running performance trace was discarded because ${reason}.`);
         }
     }
     /**
@@ -358,6 +363,17 @@ export class McpContext {
         this.#serviceWorkerCollector = undefined;
         this.#browser = undefined;
         this.#browserReady = undefined;
+    }
+    /**
+     * Releases all state bound to the current browser connection before the
+     * browser is closed or disconnected, while preserving `#hasConnected` so the
+     * next connection surfaces a reconnect notice.
+     */
+    onBrowserClosed() {
+        if (!this.#browser) {
+            return;
+        }
+        this.#resetBrowserState();
     }
     dispose() {
         this.#resetBrowserState();
@@ -838,6 +854,9 @@ export class McpContext {
         }
     }
     #isPageTarget(target) {
+        if (getTargetSubtype(target)) {
+            return false;
+        }
         const existingMcpPage = this.#mcpPages.get(target) ??
             (this.#selectedPage?.target === target ? this.#selectedPage : undefined);
         const url = existingMcpPage ? existingMcpPage.url() : target.url();
@@ -917,11 +936,11 @@ export class McpContext {
         return this.#traceResults;
     }
     async installExtension(extensionPath) {
-        const id = await Promise.race([
+        const extension = await Promise.race([
             this.browser.installExtension(extensionPath),
             new Promise((_, rej) => setTimeout(() => rej(new Error('Timeout installing extension')), 30000)),
         ]);
-        return id;
+        return extension.id;
     }
     async uninstallExtension(id) {
         await Promise.race([

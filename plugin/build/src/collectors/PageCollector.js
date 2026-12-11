@@ -69,6 +69,8 @@ export class PageCollector {
      * The newer navigations come first.
      */
     storage = [[]];
+    /** Receives the items that `maxResourcesPerNavigation` removes. */
+    onEvicted(_items) { }
     constructor(page, listeners, { maxResourcesPerNavigation, maxNavigationSaved = DEFAULT_MAX_NAVIGATION_SAVED, } = {}) {
         this.pptrPage = page;
         this.maxNavigationSaved = maxNavigationSaved;
@@ -80,7 +82,8 @@ export class PageCollector {
             this.storage[0].push(withId);
             if (maxResourcesPerNavigation !== undefined &&
                 this.storage[0].length > maxResourcesPerNavigation) {
-                this.storage[0].splice(0, this.storage[0].length - maxResourcesPerNavigation);
+                const evicted = this.storage[0].splice(0, this.storage[0].length - maxResourcesPerNavigation);
+                this.onEvicted(evicted);
             }
         });
         listenerMap['framenavigated'] = (frame) => {
@@ -180,6 +183,18 @@ export class ConsoleCollector extends PageCollector {
     dispose() {
         super.dispose();
         this.#subscriber?.unsubscribe();
+    }
+    onEvicted(items) {
+        for (const item of items) {
+            if (!('args' in item)) {
+                continue;
+            }
+            for (const arg of item.args()) {
+                void arg.dispose().catch(error => {
+                    logger?.('Failed to dispose a console message argument', error);
+                });
+            }
+        }
     }
 }
 class PageEventSubscriber {
