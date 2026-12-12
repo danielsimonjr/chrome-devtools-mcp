@@ -39,6 +39,7 @@ import {stableIdSymbol} from '../src/utils/id.js';
 
 import type {ServerConfig} from '../src/config/ServerConfig.js';
 import {
+  createMockExtension,
   createMockHTTPRequest,
   createMockMcpWorker,
   createMockPuppeteerBrowser,
@@ -773,9 +774,8 @@ describe('McpContext', () => {
     });
     const tabTarget = createMockPuppeteerTarget({
       url: 'https://example.com/',
+      type: TargetType.TAB,
     });
-    // TODO: Use TargetType.TAB once Puppeteer exposes it publicly.
-    Object.assign(tabTarget, {type: () => 'tab'});
     const context = await createMockContext({
       targets: [tabTarget, prerenderTarget, regularTarget],
     });
@@ -2054,7 +2054,6 @@ describe('McpContext', () => {
     it('releases feature state when capabilities transition from enabled to disabled', async () => {
       const config = createMockServerConfig({
         memoryDebugging: true,
-        devtoolsComments: true,
       });
       const context = await createMockContext({config});
       const releaseScreencasts = sinon
@@ -2084,7 +2083,6 @@ describe('McpContext', () => {
     it('releases feature state when switching to slim mode', async () => {
       const config = createMockServerConfig({
         memoryDebugging: true,
-        devtoolsComments: true,
       });
       const context = await createMockContext({config});
       const releaseScreencasts = sinon
@@ -2110,7 +2108,6 @@ describe('McpContext', () => {
     it('does not release state of capabilities that stay enabled or stay disabled', async () => {
       const config = createMockServerConfig({
         memoryDebugging: false,
-        devtoolsComments: true,
       });
       const context = await createMockContext({config});
       const releaseScreencasts = sinon
@@ -2127,7 +2124,6 @@ describe('McpContext', () => {
 
       await updateConfig(config, context, {
         memoryDebugging: false,
-        devtoolsComments: true,
       });
 
       sinon.assert.notCalled(releaseScreencasts);
@@ -2281,6 +2277,72 @@ describe('McpContext', () => {
 
       assert.strictEqual(context.consumeReconnectNotice(), false);
       context.dispose();
+    });
+  });
+
+  describe('extension operation deadline', () => {
+    it('leaves no deadline timer pending after an install completes', async () => {
+      const browser = createMockPuppeteerBrowser();
+      browser.installExtension.resolves(createMockExtension({id: 'abcdef'}));
+      const context = await createMockContext({browser});
+      const clock = sinon.useFakeTimers({
+        toFake: ['setTimeout', 'clearTimeout'],
+      });
+
+      const id = await context.installExtension('/tmp/extension');
+
+      assert.strictEqual(id, 'abcdef');
+      sinon.assert.calledOnceWithExactly(
+        browser.installExtension,
+        '/tmp/extension',
+      );
+      assert.strictEqual(clock.countTimers(), 0);
+    });
+
+    it('leaves no deadline timer pending after an uninstall completes', async () => {
+      const browser = createMockPuppeteerBrowser();
+      browser.uninstallExtension.resolves();
+      const context = await createMockContext({browser});
+      const clock = sinon.useFakeTimers({
+        toFake: ['setTimeout', 'clearTimeout'],
+      });
+
+      await context.uninstallExtension('abcdef');
+
+      sinon.assert.calledOnceWithExactly(browser.uninstallExtension, 'abcdef');
+      assert.strictEqual(clock.countTimers(), 0);
+    });
+
+    it('reports an install past the deadline as possibly still completing', async () => {
+      const browser = createMockPuppeteerBrowser();
+      browser.installExtension.returns(new Promise(() => {}));
+      const context = await createMockContext({browser});
+      const clock = sinon.useFakeTimers({
+        toFake: ['setTimeout', 'clearTimeout'],
+      });
+
+      const assertion = assert.rejects(
+        context.installExtension('/tmp/extension'),
+        /may still complete/,
+      );
+      await clock.runAllAsync();
+      await assertion;
+    });
+
+    it('reports an uninstall past the deadline with the retry hazard', async () => {
+      const browser = createMockPuppeteerBrowser();
+      browser.uninstallExtension.returns(new Promise(() => {}));
+      const context = await createMockContext({browser});
+      const clock = sinon.useFakeTimers({
+        toFake: ['setTimeout', 'clearTimeout'],
+      });
+
+      const assertion = assert.rejects(
+        context.uninstallExtension('abcdef'),
+        /could not find extension/,
+      );
+      await clock.runAllAsync();
+      await assertion;
     });
   });
 
