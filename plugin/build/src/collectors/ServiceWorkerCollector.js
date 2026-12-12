@@ -3,7 +3,7 @@
  * Copyright 2025 Google LLC
  * SPDX-License-Identifier: Apache-2.0
  */
-import { UncaughtError } from './PageCollector.js';
+import { disposeConsoleMessageArgs, UncaughtError } from './PageCollector.js';
 import { createIdGenerator, stableIdSymbol, } from '../utils/id.js';
 import { logger } from '../utils/logger.js';
 const CHROME_EXTENSION_PREFIX = 'chrome-extension://';
@@ -55,14 +55,16 @@ export class ServiceWorkerSubscriber {
 }
 /**
  * Stores items per extension id with stable ids, keeping at most `maxItems`
- * per extension.
+ * per extension. `onEvicted` receives each item that the limit removes.
  */
 export class ExtensionItemStore {
     #storage = new Map();
     #maxItems;
+    #onEvicted;
     #idGenerator = createIdGenerator();
-    constructor(maxItems) {
+    constructor(maxItems, onEvicted) {
         this.#maxItems = maxItems;
+        this.#onEvicted = onEvicted;
     }
     addLog(extensionId, log) {
         const logs = this.#storage.get(extensionId) ?? [];
@@ -71,7 +73,10 @@ export class ExtensionItemStore {
         });
         logs.push(withId);
         if (logs.length > this.#maxItems) {
-            logs.shift();
+            const evicted = logs.shift();
+            if (evicted) {
+                this.#onEvicted?.(evicted);
+            }
         }
         this.#storage.set(extensionId, logs);
     }
@@ -112,7 +117,7 @@ export class ServiceWorkerCollector {
     #serviceWorkerSubscribers = new Map();
     constructor(browser, maxItems = 1000) {
         this.#browser = browser;
-        this.console = new ExtensionItemStore(maxItems);
+        this.console = new ExtensionItemStore(maxItems, disposeConsoleMessageArgs);
         this.network = new ExtensionItemStore(maxItems);
     }
     async init(workers) {

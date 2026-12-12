@@ -12,6 +12,7 @@ import { handleResponse, sendCommand, startDaemon, stopDaemon, verifyDaemonVersi
 import { assertValidSessionId, getDefaultSessionId, isDaemonRunning, serializeArgs, SESSION_ID_ENV_VAR, } from './utils.js';
 import { yargs } from '../third_party/cli.js';
 import { logDisclaimers } from '../utils/disclaimers.js';
+import { parseDurationMs } from '../utils/duration.js';
 import { redactDaemonArgsForLogging, stripTerminalEscapes, } from '../utils/logger.js';
 import { VERSION } from '../version.js';
 const DEFAULT_CLI_ARGS = ['--viaCli'];
@@ -149,8 +150,15 @@ export async function runCli(rawArgs, options = {}) {
                 choices: ['md', 'json'],
                 default: 'md',
             });
-            registerCommandArgs(y, args);
-            return y;
+            const builder = y.option('rpc-timeout', {
+                type: 'string',
+                description: 'How long to wait for the tool call before cancelling it, as a positive integer followed by s, m or h, for example 90s, 5m or 1h. The --timeout of a tool does not change it.',
+                default: '180s',
+                requiresArg: true,
+                coerce: (value) => parseDurationMs('rpc-timeout', value),
+            });
+            registerCommandArgs(builder, args);
+            return builder;
         }, async (argv) => {
             const sessionId = argv.sessionId;
             try {
@@ -171,7 +179,7 @@ export async function runCli(rawArgs, options = {}) {
                     method: 'invoke_tool',
                     tool: commandName,
                     args: commandArgs,
-                }, sessionId);
+                }, sessionId, argv['rpc-timeout']);
                 let toolFailed = false;
                 if (response.success) {
                     const toolResult = JSON.parse(response.result);

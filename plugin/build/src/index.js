@@ -172,7 +172,7 @@ export class McpServer {
         }
         return await this.server.connect(transport);
     }
-    async callTool(name, args = {}) {
+    async callTool(name, args = {}, options) {
         const toolHandler = this.#tools.get(name)?.handler;
         if (!toolHandler) {
             return {
@@ -185,7 +185,7 @@ export class McpServer {
                 isError: true,
             };
         }
-        return await this.#handleToolCall(toolHandler, args);
+        return await this.#handleToolCall(toolHandler, args, options);
     }
     /**
      * Applies a new config to the running server. Only reloadable options are
