@@ -58,6 +58,24 @@ describe('WaitForHelper', () => {
     assert.strictEqual(clock.countTimers(), 0);
   });
 
+  it('accepts a prompt with an empty response', async () => {
+    const pptrPage = createMockPuppeteerPage();
+    pptrPage.url.returns('https://example.com');
+    pptrPage.waitForNavigation.returns(Promise.withResolvers<null>().promise);
+    const dialog = createMockDialog({type: 'prompt'});
+    const helper = new WaitForHelper(pptrPage, 1, 1);
+
+    const result = await helper.waitForEventsAfterAction(
+      async () => {
+        pptrPage.emit('dialog', dialog);
+      },
+      {handleDialog: '', expectNavigationIn: 0},
+    );
+
+    sinon.assert.calledOnceWithExactly(dialog.accept, '');
+    assert.strictEqual(result.dialogHandled, true);
+  });
+
   it('does not stall when an action opens a dialog without handleDialog', async () => {
     await withMcpContext(async (response, context) => {
       const mcpPage = context.getSelectedMcpPage();
@@ -285,5 +303,44 @@ describe('WaitForHelper', () => {
 
     assert.strictEqual(result.openedPages?.has(popupTarget), true);
     assert.strictEqual(pptrPage.listenerCount('popup'), 0);
+  });
+
+  it('reports a new document from the dedicated event and cleans the listener up', async () => {
+    const pptrPage = createMockPuppeteerPage();
+    pptrPage.url.returns('https://example.com');
+    pptrPage.waitForNavigation.returns(Promise.withResolvers<null>().promise);
+    const helper = new WaitForHelper(pptrPage, 1, 1);
+
+    const result = await helper.waitForEventsAfterAction(
+      async () => {
+        assert.strictEqual(
+          pptrPage.listenerCount('framenavigatednewdocument'),
+          1,
+        );
+        pptrPage.emit('framenavigatednewdocument', pptrPage.mainFrame());
+      },
+      {waitForStableDom: false, expectNavigationIn: 0},
+    );
+
+    assert.strictEqual(result.navigatedToUrl, 'https://example.com');
+    assert.strictEqual(result.sameDocument, false);
+    assert.strictEqual(pptrPage.listenerCount('framenavigatednewdocument'), 0);
+  });
+
+  it('ignores same-document navigations when reporting a new document', async () => {
+    const pptrPage = createMockPuppeteerPage();
+    pptrPage.url.returns('https://example.com');
+    pptrPage.waitForNavigation.returns(Promise.withResolvers<null>().promise);
+    const helper = new WaitForHelper(pptrPage, 1, 1);
+
+    const result = await helper.waitForEventsAfterAction(
+      async () => {
+        pptrPage.emit('framenavigatedsamedocument', pptrPage.mainFrame());
+      },
+      {waitForStableDom: false, expectNavigationIn: 0},
+    );
+
+    assert.strictEqual(result.navigatedToUrl, undefined);
+    assert.strictEqual(result.sameDocument, undefined);
   });
 });

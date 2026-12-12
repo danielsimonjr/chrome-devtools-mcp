@@ -24,6 +24,9 @@
 
 import './setupDevTools.js';
 
+import {ChildProcess} from 'node:child_process';
+import {PassThrough} from 'node:stream';
+
 import sinon from 'sinon';
 
 import type {ParsedArguments} from '../src/config/mcp-options.js';
@@ -279,10 +282,8 @@ export function createMockPuppeteerPage(): MockPuppeteerPage {
   stubEventEmitter(page);
 
   // mainFrame() must return a stable object so tests can pass it back into
-  // page.emit('framenavigated', mainFrame) and have it recognized as the
-  // same frame instance across calls. It needs real on/off/emit so the
-  // PageCollector can subscribe to FrameNavigatedWithinDocument and tests
-  // can trigger it.
+  // page.emit('framenavigatednewdocument', mainFrame) and have it recognized
+  // as the same frame instance across calls.
   const mainFrameStub = sinon.createStubInstance(CdpFrame);
   mainFrameStub.page.returns(pptrPage);
   stubEventEmitter(mainFrameStub);
@@ -365,7 +366,7 @@ export function createMockWebMCPTool(options: {
   return tool;
 }
 
-export abstract class MockTarget extends Target {
+export class MockTarget extends Target {
   override asPage(): Promise<Page> {
     throw new Error('Not implemented');
   }
@@ -387,6 +388,9 @@ export abstract class MockTarget extends Target {
   override opener(): Target | undefined {
     return undefined;
   }
+  override close(): Promise<void> {
+    throw new Error('Not implemented');
+  }
   _getTargetInfo(): Protocol.Target.TargetInfo {
     throw new Error('Not implemented');
   }
@@ -407,9 +411,7 @@ export function createMockPuppeteerTarget(
   target.page.resolves(page);
   target.asPage.resolves(page);
   target.type.returns(options.type ?? TargetType.PAGE);
-  if (options.subtype !== undefined) {
-    Object.assign(target, {subtype: () => options.subtype});
-  }
+  target.subtype.returns(options.subtype);
   target.url.returns(options.url ?? 'https://example.com');
   target._getTargetInfo.returns({
     targetId: '<mock-target-id>',
@@ -497,6 +499,7 @@ export function createMockElementHandle(): {
 } {
   const handle =
     sinon.createStubInstance<ElementHandle<Element>>(ElementHandle);
+  handle.backendNodeId = sinon.stub();
   handle.remoteObject.returns({type: 'object', objectId: '<mock-object-id>'});
   handle.dispose.resolves();
   const locator = sinon.createStubInstance<Locator<Element>>(Locator);
@@ -1155,6 +1158,18 @@ export function createMockExtension(
   sinon.stub(extension, 'version').get(() => options.version ?? '1.0.0');
   sinon.stub(extension, 'enabled').get(() => options.enabled ?? true);
   return extension as unknown as Extension;
+}
+
+export type MockChildProcess = sinon.SinonStubbedInstance<ChildProcess> & {
+  stdout: PassThrough;
+  stderr: PassThrough;
+};
+
+export function createMockChildProcess(): MockChildProcess {
+  return Object.assign(sinon.createStubInstance(ChildProcess), {
+    stdout: new PassThrough(),
+    stderr: new PassThrough(),
+  });
 }
 
 export function createMockHeapSnapshotStats(): DevTools.HeapSnapshotModel.HeapSnapshotModel.Statistics {

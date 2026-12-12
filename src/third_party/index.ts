@@ -11,14 +11,16 @@ import 'core-js/modules/es.promise.with-resolvers.js';
 import 'core-js/modules/es.set.union.v2.js';
 import 'core-js/proposals/iterator-helpers.js';
 
-import type {Flags, OutputMode, Result, RunnerResult} from 'lighthouse';
 import type {Page} from 'puppeteer-core';
 
 import type * as BrowserBundle from './browser.js';
 import type * as LighthouseBundle from './lighthouse-devtools-mcp-bundle.js';
 import * as zod from './zod.js';
 
-export type {Flags, Result, RunnerResult, OutputMode};
+export type Flags = LighthouseBundle.Flags;
+export type Result = LighthouseBundle.Result;
+export type RunnerResult = LighthouseBundle.RunnerResult;
+export type OutputMode = LighthouseBundle.OutputMode;
 
 export type {YargsOptions, InferredOptionTypes} from './cli.js';
 export {yargs, hideBin, semver, PipeTransport} from './cli.js';
@@ -61,9 +63,9 @@ export {
 export {Mutex} from 'puppeteer-core/internal/util/Mutex.js';
 export {PredefinedNetworkConditions} from 'puppeteer-core/internal/cdp/PredefinedNetworkConditions.js';
 // eslint-disable-next-line no-restricted-imports
-export * as StringUtilities from '../../third_party/devtools-frontend/front_end/core/platform/StringUtilities.js';
+export * as StringUtilities from '../../../front_end/core/platform/StringUtilities.js';
 // eslint-disable-next-line no-restricted-imports
-export * as Debouncer from '../../third_party/devtools-frontend/front_end/core/common/Debouncer.js';
+export * as Debouncer from '../../../front_end/core/common/Debouncer.js';
 export async function getToonEncode(): Promise<(val: unknown) => string> {
   const {encode} = await import('@toon-format/toon');
   return encode;

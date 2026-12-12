@@ -352,6 +352,23 @@ describe('McpServer', () => {
       }
     });
 
+    it('forwards the signal of a direct call to the tool handler', async () => {
+      const handle = sinon
+        .stub(ToolHandler.prototype, 'handle')
+        .resolves({content: []});
+      const {server} = await createTestServer();
+      const {signal} = new AbortController();
+
+      await server.callTool('list_pages', {}, {signal});
+
+      sinon.assert.calledOnceWithExactly(
+        handle,
+        {},
+        sinon.match({signal: sinon.match.same(signal)}),
+      );
+      await server.close();
+    });
+
     it('returns an error for unknown tool names', async () => {
       const {server, browserManager} = await createTestServer();
 
@@ -668,6 +685,12 @@ describe('McpServer', () => {
     it('can disable javascript evaluation tools', async () => {
       const names = await listToolNames(['--no-javascript-evaluation']);
       assert.ok(!names.includes('evaluate_script'));
+    });
+
+    it('can disable devtools comments tools', async () => {
+      const names = await listToolNames(['--no-devtools-comments']);
+      assert.ok(!names.includes('open_devtools'));
+      assert.ok(!names.includes('get_devtools_comments'));
     });
   });
 
