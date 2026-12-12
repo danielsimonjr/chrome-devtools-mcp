@@ -1,0 +1,9 @@
+{
+  "_comment": "Read by .fork/build-runtime.mjs. This file is the only place that names the upstream repository, the release tag format, the revision trailer and the GN settings. The path can be overridden with FORK_BUILD_CONFIG.",
+  "upstreamUrl": "https://github.com/ChromeDevTools/chrome-devtools-mcp.git",
+  "tagPrefix": "chrome-devtools-mcp-v",
+  "revisionTrailer": "GitOrigin-RevId",
+  "forAgentsMarker": "scripts/setup-devtools-frontend.ts",
+  "outDir": "out/Default",
+  "gnArgs": "is_debug=false"
+}

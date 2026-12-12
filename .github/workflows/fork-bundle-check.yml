@@ -2,8 +2,8 @@
 # It proves that the committed plugin/ equals a fresh build, and that plugin/ starts as an MCP server
 # from an isolated copy (see .fork/README.md).
 #
-# The build steps are the ones upstream's publish job runs: `npm run sync`, then `npm run build:release`.
-# The same steps, in the same order, are in sync-upstream.yml. Change both together.
+# The build is .fork/build-runtime.mjs: the build that upstream's publish job runs, for the upstream
+# layout of this tree. sync-upstream.yml calls the same script, so the build steps exist once.
 
 name: Fork bundle check
 
@@ -33,15 +33,13 @@ jobs:
           cache: npm
           node-version: 22 # build works only with 22+.
 
-      - name: Install and sync dependencies
-        shell: bash
-        run: npm run sync
+      - name: Test the fork scripts
+        run: node --test .fork/build-runtime.test.mjs
+
+      - name: Build the runtime
+        run: node .fork/build-runtime.mjs
         env:
           PUPPETEER_SKIP_DOWNLOAD: true
-
-      - name: Build
-        run: npm run build:release
-        env:
           NODE_OPTIONS: '--max_old_space_size=4096'
 
       - name: Regenerate the plugin directory

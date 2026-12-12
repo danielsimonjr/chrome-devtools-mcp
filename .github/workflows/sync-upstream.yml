@@ -11,8 +11,9 @@ name: sync-upstream
 # This job does all the WORK (sync, rebuild, smoke-test) but deliberately does NOT
 # merge: an unattended bot must never merge its own output. It opens a PR for a human.
 #
-# The build steps are the ones upstream's publish job runs (`npm run sync`, then
-# `npm run build:release`). fork-bundle-check.yml runs the same steps. Change both together.
+# The build is .fork/build-runtime.mjs: the build that upstream's publish job runs, for the
+# upstream layout of the merged tree. fork-bundle-check.yml calls the same script, so the
+# build steps exist once.
 
 on:
   schedule:
@@ -94,11 +95,12 @@ jobs:
           NODE_OPTIONS: '--max_old_space_size=4096'
         run: |
           set -euo pipefail
-          # `npm run sync` is `npm ci`, the devtools-frontend submodule and `gclient sync`.
-          # `npm run build:release` is the GN and Ninja build that upstream publishes from.
+          # .fork/build-runtime.mjs runs the release build that upstream publishes from. It reads
+          # the layout of the merged tree: `npm run sync` and `npm run build:release` up to
+          # upstream 1.15.0, and the devtools-frontend checkout from 1.16.0. The script fails when
+          # it cannot tell which devtools-frontend revision a release was built from.
           # Do NOT use `npm run build`: it is the debug build and it is not what ships.
-          npm run sync
-          npm run build:release
+          node .fork/build-runtime.mjs
           # sync-plugin-dir copies exactly the files that `npm pack` ships. apply-patches
           # rewrites the manifests and their versions. Together these two write ONLY
           # plugin/ and .claude-plugin/, which the commit step stages.

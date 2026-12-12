@@ -19,7 +19,7 @@ Verify it with `git diff --name-status <last merged tag> HEAD -- . ':!plugin' ':
 | `.github/workflows/fork-bundle-check.yml` | The fork's own CI gate.                                                       |
 | other files in `.github/workflows/`       | Upstream workflows, kept as the fork has them. They are disabled in the fork. |
 | `AGENTS.md`                               | Fork notes. They sit at the top, away from the end where upstream appends.    |
-| `CONTRIBUTING.md`, `eslint.config.js`     | One note, and one ignore line for `.fork/`.                                   |
+| `eslint.config.js`                        | One ignore line for `.fork/`.                                                 |
 
 `package.json`, `package-lock.json`, `src/version.ts`, `.gitignore` and `CHANGELOG.md`
 are identical to upstream. The fork never edits a file that upstream's release tooling
@@ -27,14 +27,20 @@ rewrites, so a sync never conflicts on one.
 
 ## The build and the plugin directory
 
-Upstream builds with GN and Ninja. The release build is the one upstream publishes from:
+Upstream builds with GN and Ninja. `node .fork/build-runtime.mjs` runs the release build that
+upstream publishes from. Both workflows call this script, so the build steps exist once. The
+script reads `.fork/build-config.json`, the only place that names the upstream URL, the tag
+format, the revision trailer and the GN arguments. FORK_BUILD_CONFIG overrides the config path.
+`--dry-run` prints the commands and runs none of them.
 
-```sh
-npm run sync            # npm ci, the devtools-frontend submodule, gclient sync
-npm run build:release   # writes out/Default/gen/src
-```
+The script picks the build from the upstream layout of the tree. The layout is `for_agents` when
+`scripts/setup-devtools-frontend.ts` exists, and `standalone` when it does not:
 
-`out/Default/gen/src` is the package runtime. Two scripts turn it into `plugin/`:
+- **standalone** (upstream up to 1.15.0): `npm run sync` and `npm run build:release`.
+- **for_agents** (upstream from 1.16.0): see "The for_agents layout" below.
+
+Both layouts write `out/Default/gen/src`. That directory is the package runtime. Two scripts turn it
+into `plugin/`:
 
 - `node .fork/sync-plugin-dir.mjs` copies the files that `npm pack --dry-run` lists. The
   file set therefore equals the `files` list of `package.json`, negations included. The
@@ -43,9 +49,33 @@ npm run build:release   # writes out/Default/gen/src
   the marketplace. The version comes from `package.json`. One launcher definition serves both
   manifests, and it carries `--no-usage-statistics`.
 
-The repository root `build/` directory is not tracked. Every `gn gen` runs
+In the standalone layout, the repository root `build/` directory is not tracked. Every `gn gen` runs
 `scripts/link-devtools-deps.ts`, which deletes the root `build/` and links it to
 `third_party/devtools-frontend/build`. Upstream's `.gitignore` ignores `/build`.
+
+## The for_agents layout
+
+From 1.16.0 the upstream repository is a read-only mirror of the `for_agents/` directory of
+devtools-frontend. The mirror has no `npm run sync`, no GN files and no submodule. Its
+`package.json` scripts build with `autoninja -C ../out/...`, which works only inside a
+devtools-frontend checkout. Upstream's publish job therefore builds in three steps. The script
+runs the same three steps:
+
+1. `scripts/setup-devtools-frontend.ts` checks out devtools-frontend, runs `gclient sync` and
+   builds the `for_agents` target. The work directory holds the checkout and depot_tools. It
+   lies outside the repository.
+2. `scripts/stage-npm-package.ts` copies the build output to `out/Default/gen/src`.
+3. `scripts/verify-npm-package.js` checks the file list of the staged package.
+
+**The revision is pinned.** Each release commit records the devtools-frontend revision in a
+`GitOrigin-RevId` trailer. The script reads the trailer of the tag `chrome-devtools-mcp-v<version>`
+and passes it as `--rev`. It fetches the tag from the upstream URL when the clone has none. Without
+`--rev`, upstream's script reads the trailer from the HEAD commit. On a fork branch that commit is
+a merge or a fork commit with no trailer, and the script would build the devtools-frontend main
+branch. The fork script fails when the trailer is missing or is not a 40-digit revision.
+
+The fork needs no `npm ci` in this layout. `sync-plugin-dir.mjs` runs `npm pack` with
+`--ignore-scripts`, and no other fork script needs `node_modules`.
 
 `plugin/build` is not ignored, so a plain `git add` stages it. **Never use `git add -f`.** A
 forced add once committed a TypeScript build cache (`*.tsbuildinfo`) that `.gitignore`
@@ -73,10 +103,12 @@ the merge only has to leave valid JSON.
 **Why the merge stays open.** `.github/workflows` must return to the fork's state even when git
 merged it without a conflict. That needs the merge uncommitted.
 
-**Residual conflicts.** Three small fork edits live in upstream-owned files: the `AGENTS.md` top
-section, one `CONTRIBUTING.md` paragraph and one `eslint.config.js` line. They conflict only when
-upstream edits the lines next to them. The run then fails and names the file. Resolve it by hand
-and keep the fork lines.
+**Residual conflicts.** Two small fork edits live in upstream-owned files: the `AGENTS.md` top
+section and one `eslint.config.js` line. They conflict only when upstream edits the lines next to
+them. The run then fails and names the file. Resolve it by hand and keep the fork lines.
+
+Keep every other fork note out of upstream-owned files. A note in `CONTRIBUTING.md` conflicted on
+every run when upstream rewrote the section around it (1.16.0). Put a new note in this directory.
 
 ### Run a sync by hand
 
@@ -86,7 +118,7 @@ git checkout -b sync/<version> origin/main
 git merge --no-commit --no-ff chrome-devtools-mcp-v<version>
 node .fork/resolve-merge.mjs
 git commit --no-edit
-npm run sync && npm run build:release
+node .fork/build-runtime.mjs
 node .fork/sync-plugin-dir.mjs && node .fork/apply-patches.mjs
 node .fork/smoke-test.mjs
 git rm -r -q --cached --ignore-unmatch -- plugin/build plugin/skills
@@ -104,8 +136,10 @@ index first makes the index match the files on disk exactly. `--cached` keeps th
 
 ## CI checks
 
-`fork-bundle-check.yml` runs on pull requests and on pushes to `main`. It runs the build, regenerates
-`plugin/`, then runs two checks:
+`fork-bundle-check.yml` runs on pull requests and on pushes to `main`. It runs the unit tests of
+`.fork/build-runtime.mjs` (`node --test .fork/build-runtime.test.mjs`; do not point the runner at
+the directory, because it would start every script in it). It runs the build, regenerates `plugin/`,
+then runs two checks:
 
 - `.fork/check-bundle-content.mjs` compares `plugin/build`, `plugin/skills` and the three generated
   manifests with the committed bytes. It fails on a differing file, a missing file, a new file that

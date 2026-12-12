@@ -7,6 +7,21 @@ and release-please rewrites it on every release, so a fork entry there conflicts
 
 ### Changed
 
+- **The fork builds the runtime with `.fork/build-runtime.mjs`.** Upstream 1.16.0 became a mirror of
+  the `for_agents/` directory of devtools-frontend. It removed `npm run sync`, the GN files and the
+  submodule, so the old build steps cannot run on a 1.16.0 tree. The script picks the build from the
+  layout of the tree. It keeps `npm run sync` and `npm run build:release` for the standalone layout.
+  For the `for_agents` layout it runs upstream's `setup-devtools-frontend.ts`,
+  `stage-npm-package.ts` and `verify-npm-package.js`, and it pins the devtools-frontend revision to
+  the `GitOrigin-RevId` trailer of the release tag. It fails when that trailer is missing.
+  `sync-upstream.yml` and `fork-bundle-check.yml` both call the script. The new
+  `.fork/build-config.json` holds the upstream URL, the tag format, the trailer name and the GN
+  arguments. `fork-bundle-check.yml` runs the unit tests of the script.
+- The `--ignore-scripts` note leaves `CONTRIBUTING.md`, so a sync merge cannot conflict on that file.
+  Upstream rewrote the section around the note in 1.16.0, and that conflict failed the sync job on
+  every run. The note named a `chrome-devtools-frontend` npm dependency that `package.json` no longer
+  lists, and the fork no longer runs `npm ci` for the `for_agents` layout, so the note is dropped,
+  not moved. `CONTRIBUTING.md` equals upstream again.
 - The sync workflow starts the bundle check on the sync branch, so a sync pull request shows its
   check result. A pull request opened with the workflow token starts no workflow.
 - Sync to upstream 1.14.0 (from 1.8.1). The fork version now equals the upstream version.
