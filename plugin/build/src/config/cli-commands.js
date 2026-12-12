@@ -89,6 +89,7 @@ export function registerCommandArgs(y, args) {
 export const GLOBAL_CLI_OPTIONS = new Map([
     ['sessionId', 'value'],
     ['outputFormat', 'value'],
+    ['rpcTimeout', 'value'],
     ['help', 'boolean'],
     ['version', 'boolean'],
 ]);

@@ -32,9 +32,8 @@ export const mcpOptions = {
     },
     devtoolsComments: {
         type: 'boolean',
-        describe: 'Whether to enable DevTools comments tools. Internal WIP feature.',
-        hidden: true,
-        default: false,
+        describe: 'Whether to enable DevTools comments tools. Use --no-devtools-comments to disable.',
+        default: true,
         reloadable: true,
     },
     experimentalDevtools: {

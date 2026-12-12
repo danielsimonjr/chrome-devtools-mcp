@@ -67,6 +67,7 @@ import {
   fetchWithValidatedRedirects,
   validateUrlNotBlocked,
 } from './utils/network.js';
+import {raceWithTimeout} from './utils/raceWithTimeout.js';
 import type {TaskQueue, TaskRunner} from './utils/TaskRunner.js';
 import {isAllowedUrl} from './utils/url.js';
 
@@ -138,19 +139,46 @@ const FEATURE_CONTROLLERS: readonly FeatureController[] = [
   },
 ];
 
-function getTargetSubtype(target: Target): string | undefined {
-  if ('subtype' in target && typeof target.subtype === 'function') {
-    const subtype: unknown = target.subtype();
-    return typeof subtype === 'string' ? subtype : undefined;
-  }
-  return undefined;
-}
-
 // Page ids are handed out from a process-wide counter so they stay unique
 // across all contexts, in particular across browser reconnects. An id issued
 // before a reconnect then fails to resolve instead of hitting an unrelated
 // page of the reconnected browser.
 let nextPageId = 1;
+
+// Chrome cannot cancel an extension install or uninstall, so this bounds only
+// how long we wait.
+const EXTENSION_OPERATION_TIMEOUT_MS = 30_000;
+
+function extensionTimeoutError(
+  action: 'install' | 'uninstall',
+  timeoutMs: number,
+): Error {
+  if (action === 'install') {
+    return new Error(
+      `Timed out after ${timeoutMs}ms waiting for Chrome to install the ` +
+        `extension. Chrome cannot cancel an in-flight install, so it may ` +
+        `still complete. Check list_extensions before retrying.`,
+    );
+  }
+  return new Error(
+    `Timed out after ${timeoutMs}ms waiting for Chrome to uninstall the ` +
+      `extension. Chrome cannot cancel an in-flight uninstall, so it may ` +
+      `still complete. Check list_extensions before retrying: if the ` +
+      `extension is already gone, a retry fails with "could not find ` +
+      `extension".`,
+  );
+}
+
+function raceExtensionOperation<T>(
+  operation: Promise<T>,
+  action: 'install' | 'uninstall',
+): Promise<T> {
+  return raceWithTimeout(operation, {
+    timeoutMs: EXTENSION_OPERATION_TIMEOUT_MS,
+    createError: () =>
+      extensionTimeoutError(action, EXTENSION_OPERATION_TIMEOUT_MS),
+  });
+}
 
 export class McpContext implements Context, BrowserlessContext {
   logger: Logger;
@@ -1024,7 +1052,7 @@ export class McpContext implements Context, BrowserlessContext {
   }
 
   #isPageTarget(target: Target): boolean {
-    if (getTargetSubtype(target)) {
+    if (target.subtype()) {
       return false;
     }
     const existingMcpPage =
@@ -1138,25 +1166,18 @@ export class McpContext implements Context, BrowserlessContext {
   }
 
   async installExtension(extensionPath: string): Promise<string> {
-    const extension = await Promise.race([
+    const extension = await raceExtensionOperation(
       this.browser.installExtension(extensionPath),
-      new Promise<never>((_, rej) =>
-        setTimeout(() => rej(new Error('Timeout installing extension')), 30000),
-      ),
-    ]);
+      'install',
+    );
     return extension.id;
   }
 
   async uninstallExtension(id: string): Promise<void> {
-    await Promise.race([
+    await raceExtensionOperation(
       this.browser.uninstallExtension(id),
-      new Promise<void>((_, rej) =>
-        setTimeout(
-          () => rej(new Error('Timeout uninstalling extension')),
-          30000,
-        ),
-      ),
-    ]);
+      'uninstall',
+    );
   }
 
   async triggerExtensionAction(id: string): Promise<void> {

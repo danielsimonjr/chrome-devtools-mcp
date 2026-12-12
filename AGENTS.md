@@ -37,7 +37,6 @@ with `filePaths`.
 - Use `npm run test` to build and run tests, run all tests to verify correctness.
 - Use `npm run test path-to-test.ts` to build and run a single test file, for example, `npm run test tests/McpContext.test.ts`.
 - Use `npm run format` to fix formatting and get linting errors.
-- Never modify `third_party/devtools-frontend` except for experimentation: it is a git submodule, a mirror of the actual codebase.
 
 ## Third-party bundles
 

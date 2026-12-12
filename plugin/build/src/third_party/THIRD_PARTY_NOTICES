@@ -1003,7 +1003,7 @@ SOFTWARE.
 
 Name: devtools-frontend
 URL: https://github.com/ChromeDevTools/devtools-frontend
-Version: c2aab216bc28dddab9da2daf689c5888dd395bb9
+Version: 7f11eaf713bd15f733cc967e20df5dedd4485a24
 License: Apache-2.0
 
 // Copyright 2014 The Chromium Authors
@@ -1229,7 +1229,7 @@ License: Apache-2.0
       same "printed page" as the copyright notice for easier
       identification within third-party archives.
 
-   Copyright [yyyy] [name of copyright owner]
+   Copyright 2014 Google Inc.
 
    Licensed under the Apache License, Version 2.0 (the "License");
    you may not use this file except in compliance with the License.

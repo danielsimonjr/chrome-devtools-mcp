@@ -71,6 +71,7 @@ import { McpWorker } from './McpWorker.js';
 import { fileUrlToPathWithPosixFallback, getTempFilePath, resolveCanonicalPath, } from './utils/files.js';
 import { escapeForLog, redactUrlForLogging } from './utils/logger.js';
 import { fetchWithValidatedRedirects, validateUrlNotBlocked, } from './utils/network.js';
+import { raceWithTimeout } from './utils/raceWithTimeout.js';
 import { isAllowedUrl } from './utils/url.js';
 function hasOptionChanged(gate, previousArgs, nextArgs) {
     return gate.options.some(option => !isDeepStrictEqual(nextArgs[option], previousArgs[option]));
@@ -105,18 +106,32 @@ const FEATURE_CONTROLLERS = [
         onDisable: context => context.releaseDevToolsComments(),
     },
 ];
-function getTargetSubtype(target) {
-    if ('subtype' in target && typeof target.subtype === 'function') {
-        const subtype = target.subtype();
-        return typeof subtype === 'string' ? subtype : undefined;
-    }
-    return undefined;
-}
 // Page ids are handed out from a process-wide counter so they stay unique
 // across all contexts, in particular across browser reconnects. An id issued
 // before a reconnect then fails to resolve instead of hitting an unrelated
 // page of the reconnected browser.
 let nextPageId = 1;
+// Chrome cannot cancel an extension install or uninstall, so this bounds only
+// how long we wait.
+const EXTENSION_OPERATION_TIMEOUT_MS = 30_000;
+function extensionTimeoutError(action, timeoutMs) {
+    if (action === 'install') {
+        return new Error(`Timed out after ${timeoutMs}ms waiting for Chrome to install the ` +
+            `extension. Chrome cannot cancel an in-flight install, so it may ` +
+            `still complete. Check list_extensions before retrying.`);
+    }
+    return new Error(`Timed out after ${timeoutMs}ms waiting for Chrome to uninstall the ` +
+        `extension. Chrome cannot cancel an in-flight uninstall, so it may ` +
+        `still complete. Check list_extensions before retrying: if the ` +
+        `extension is already gone, a retry fails with "could not find ` +
+        `extension".`);
+}
+function raceExtensionOperation(operation, action) {
+    return raceWithTimeout(operation, {
+        timeoutMs: EXTENSION_OPERATION_TIMEOUT_MS,
+        createError: () => extensionTimeoutError(action, EXTENSION_OPERATION_TIMEOUT_MS),
+    });
+}
 export class McpContext {
     logger;
     #browser;
@@ -854,7 +869,7 @@ export class McpContext {
         }
     }
     #isPageTarget(target) {
-        if (getTargetSubtype(target)) {
+        if (target.subtype()) {
             return false;
         }
         const existingMcpPage = this.#mcpPages.get(target) ??
@@ -936,17 +951,11 @@ export class McpContext {
         return this.#traceResults;
     }
     async installExtension(extensionPath) {
-        const extension = await Promise.race([
-            this.browser.installExtension(extensionPath),
-            new Promise((_, rej) => setTimeout(() => rej(new Error('Timeout installing extension')), 30000)),
-        ]);
+        const extension = await raceExtensionOperation(this.browser.installExtension(extensionPath), 'install');
         return extension.id;
     }
     async uninstallExtension(id) {
-        await Promise.race([
-            this.browser.uninstallExtension(id),
-            new Promise((_, rej) => setTimeout(() => rej(new Error('Timeout uninstalling extension')), 30000)),
-        ]);
+        await raceExtensionOperation(this.browser.uninstallExtension(id), 'uninstall');
     }
     async triggerExtensionAction(id) {
         const extensions = await this.browser.extensions();
