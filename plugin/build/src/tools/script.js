@@ -57,6 +57,7 @@ var __disposeResources = (this && this.__disposeResources) || (function (Suppres
 });
 import { pathToFileURL } from 'node:url';
 import { zod } from '../third_party/index.js';
+import { raceWithSignal } from '../utils/raceWithSignal.js';
 import { ToolCategory } from './categories.js';
 import { defineTool, pageIdSchema, } from './ToolDefinition.js';
 export const evaluateScript = defineTool((cliArgs) => {
@@ -151,6 +152,7 @@ Example with arguments: \`(el) => el.innerText\`
                         await performEvaluation(worker, source, format, [], response, {
                             filePath,
                             context,
+                            signal: request.signal,
                         });
                     }, 
                     // Service workers cannot interact with the DOM, so never wait for it.
@@ -191,6 +193,7 @@ Example with arguments: \`(el) => el.innerText\`
                     await performEvaluation(evaluatable, source, format, args, response, {
                         filePath,
                         context,
+                        signal: request.signal,
                     });
                 }, { handleDialog: dialogAction ?? 'accept', waitForStableDom });
                 response.attachWaitForResult(result);
@@ -226,62 +229,70 @@ const resolveScriptSource = async (inlineSource, sourcePath, context) => {
         throw new Error(`Unable to read script source from ${sourcePath}: ${errorMessage}`, { cause: error });
     }
 };
-const performEvaluation = async (evaluatable, source, format, args, response, options) => {
-    let result;
-    if (format === 'function') {
-        const env_2 = { stack: [], error: void 0, hasError: false };
-        try {
-            const functionSource = source.trimEnd().replace(/;$/, '');
-            const fn = __addDisposableResource(env_2, await evaluatable.evaluateHandle(`(\n${functionSource}\n)`), false);
-            // Normalize non-Error values inside the page callback (serialized by Puppeteer) so CDP preserves the message.
-            result = await evaluatable.evaluate(async (fn, ...args) => {
-                try {
-                    return JSON.stringify(await fn(...args));
-                }
-                catch (err) {
-                    if (err instanceof Error ||
-                        (typeof err === 'object' &&
-                            err !== null &&
-                            'message' in err &&
-                            typeof err.message === 'string')) {
-                        throw err;
-                    }
-                    let message;
+const evaluate = async (evaluatable, source, format, args, signal) => {
+    const env_2 = { stack: [], error: void 0, hasError: false };
+    try {
+        if (format === 'function') {
+            const env_3 = { stack: [], error: void 0, hasError: false };
+            try {
+                const functionSource = source.trimEnd().replace(/;$/, '');
+                const fn = __addDisposableResource(env_3, await evaluatable.evaluateHandle(`(\n${functionSource}\n)`), false);
+                signal?.throwIfAborted();
+                // Normalize non-Error values inside the page callback (serialized by Puppeteer) so CDP preserves the message.
+                return await evaluatable.evaluate(async (fn, ...args) => {
                     try {
-                        message =
-                            typeof err === 'object' && err !== null
-                                ? JSON.stringify(err)
-                                : String(err);
+                        return JSON.stringify(await fn(...args));
                     }
-                    catch {
-                        message = String(err);
+                    catch (err) {
+                        if (err instanceof Error ||
+                            (typeof err === 'object' &&
+                                err !== null &&
+                                'message' in err &&
+                                typeof err.message === 'string')) {
+                            throw err;
+                        }
+                        let message;
+                        try {
+                            message =
+                                typeof err === 'object' && err !== null
+                                    ? JSON.stringify(err)
+                                    : String(err);
+                        }
+                        catch {
+                            message = String(err);
+                        }
+                        throw new Error(message);
                     }
-                    throw new Error(message);
-                }
-            }, fn, ...args);
+                }, fn, ...args);
+            }
+            catch (e_2) {
+                env_3.error = e_2;
+                env_3.hasError = true;
+            }
+            finally {
+                __disposeResources(env_3);
+            }
         }
-        catch (e_2) {
-            env_2.error = e_2;
-            env_2.hasError = true;
-        }
-        finally {
-            __disposeResources(env_2);
-        }
+        const value = __addDisposableResource(env_2, await evaluatable.evaluateHandle(source), false);
+        signal?.throwIfAborted();
+        return await evaluatable.evaluate(value => JSON.stringify(value), value);
     }
-    else {
-        const env_3 = { stack: [], error: void 0, hasError: false };
-        try {
-            const value = __addDisposableResource(env_3, await evaluatable.evaluateHandle(source), false);
-            result = await evaluatable.evaluate(value => JSON.stringify(value), value);
-        }
-        catch (e_3) {
-            env_3.error = e_3;
-            env_3.hasError = true;
-        }
-        finally {
-            __disposeResources(env_3);
-        }
+    catch (e_3) {
+        env_2.error = e_3;
+        env_2.hasError = true;
     }
+    finally {
+        __disposeResources(env_2);
+    }
+};
+const performEvaluation = async (evaluatable, source, format, args, response, options) => {
+    const { signal } = options;
+    signal?.throwIfAborted();
+    const evaluation = evaluate(evaluatable, source, format, args, signal);
+    // The page may never settle the evaluation, so stop waiting on cancellation.
+    const result = signal
+        ? await raceWithSignal(evaluation, signal)
+        : await evaluation;
     if (options.filePath) {
         const data = new TextEncoder().encode(result ?? 'undefined');
         const { filename } = await options.context.saveFile(data, options.filePath, '.json');

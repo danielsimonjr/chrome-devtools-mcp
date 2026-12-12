@@ -4,7 +4,7 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 import { FakeIssuesManager } from '../devtools/DevtoolsUtils.js';
-import { DevTools, FrameEvent, } from '../third_party/browser.js';
+import { DevTools, } from '../third_party/browser.js';
 import { createIdGenerator, stableIdSymbol, } from '../utils/id.js';
 import { logger } from '../utils/logger.js';
 import { DEFAULT_MAX_NAVIGATION_SAVED } from './constants.js';
@@ -60,8 +60,6 @@ export class UncaughtError {
 export class PageCollector {
     pptrPage;
     #listeners;
-    #pendingSameDocumentNavigation = false;
-    #frameNavigatedWithinDocumentTarget;
     maxNavigationSaved;
     /**
      * This maps a Page to a list of navigations with a sub-list
@@ -74,7 +72,6 @@ export class PageCollector {
     constructor(page, listeners, { maxResourcesPerNavigation, maxNavigationSaved = DEFAULT_MAX_NAVIGATION_SAVED, } = {}) {
         this.pptrPage = page;
         this.maxNavigationSaved = maxNavigationSaved;
-        this.#attachFrameNavigatedWithinDocumentListener();
         const idGenerator = createIdGenerator();
         const listenerMap = listeners(value => {
             const withId = value;
@@ -86,21 +83,11 @@ export class PageCollector {
                 this.onEvicted(evicted);
             }
         });
-        listenerMap['framenavigated'] = (frame) => {
-            // Only split the storage on main frame navigation
+        listenerMap['framenavigatednewdocument'] = (frame) => {
+            // Only split the storage on main frame navigation. Puppeteer reports
+            // same-document (SPA) navigations with `framenavigatedsamedocument`
+            // instead, so they must not rotate the retained history.
             if (frame !== this.pptrPage.mainFrame()) {
-                return;
-            }
-            // Re-attach the listener to the current main frame: a cross-document
-            // navigation may have replaced the frame object, so the reference
-            // captured at construction time would be stale.
-            this.#attachFrameNavigatedWithinDocumentListener();
-            // Same-document (SPA) navigations also emit `framenavigated`, but they
-            // must not rotate the retained history. Puppeteer emits
-            // `FrameNavigatedWithinDocument` right before `FrameNavigated` for such
-            // navigations, so consume the flag here to skip the split.
-            if (this.#pendingSameDocumentNavigation) {
-                this.#pendingSameDocumentNavigation = false;
                 return;
             }
             this.splitAfterNavigation();
@@ -111,28 +98,10 @@ export class PageCollector {
         this.#listeners = listenerMap;
     }
     dispose() {
-        this.#detachFrameNavigatedWithinDocumentListener();
         if (this.#listeners) {
             for (const [name, listener] of Object.entries(this.#listeners)) {
                 this.pptrPage.off(name, listener);
             }
-        }
-    }
-    // Puppeteer emits this right before the page-level navigation event for
-    // same-document (SPA) navigations, which lets `framenavigated` skip the
-    // history rotation for those navigations.
-    #onFrameNavigatedWithinDocument = () => {
-        this.#pendingSameDocumentNavigation = true;
-    };
-    #attachFrameNavigatedWithinDocumentListener() {
-        this.#detachFrameNavigatedWithinDocumentListener();
-        this.#frameNavigatedWithinDocumentTarget = this.pptrPage.mainFrame();
-        this.#frameNavigatedWithinDocumentTarget.on(FrameEvent.FrameNavigatedWithinDocument, this.#onFrameNavigatedWithinDocument);
-    }
-    #detachFrameNavigatedWithinDocumentListener() {
-        if (this.#frameNavigatedWithinDocumentTarget) {
-            this.#frameNavigatedWithinDocumentTarget.off(FrameEvent.FrameNavigatedWithinDocument, this.#onFrameNavigatedWithinDocument);
-            this.#frameNavigatedWithinDocumentTarget = undefined;
         }
     }
     splitAfterNavigation() {
@@ -172,6 +141,20 @@ export class PageCollector {
         return;
     }
 }
+/**
+ * Disposes the argument handles of a console message. Other items have no
+ * handles to dispose.
+ */
+export function disposeConsoleMessageArgs(item) {
+    if (!('args' in item)) {
+        return;
+    }
+    for (const arg of item.args()) {
+        void arg.dispose().catch(error => {
+            logger?.('Failed to dispose a console message argument', error);
+        });
+    }
+}
 export class ConsoleCollector extends PageCollector {
     static MAX_MESSAGES_PER_NAVIGATION = 10_000;
     #subscriber;
@@ -186,14 +169,7 @@ export class ConsoleCollector extends PageCollector {
     }
     onEvicted(items) {
         for (const item of items) {
-            if (!('args' in item)) {
-                continue;
-            }
-            for (const arg of item.args()) {
-                void arg.dispose().catch(error => {
-                    logger?.('Failed to dispose a console message argument', error);
-                });
-            }
+            disposeConsoleMessageArgs(item);
         }
     }
 }
@@ -203,8 +179,6 @@ class PageEventSubscriber {
     #seenKeys = new Set();
     #seenIssues = new Set();
     #page;
-    #pendingSameDocumentNavigation = false;
-    #frameNavigatedWithinDocumentTarget;
     constructor(page) {
         this.#page = page;
     }
@@ -218,16 +192,14 @@ class PageEventSubscriber {
     }
     subscribe() {
         this.#resetIssueAggregator();
-        this.#page.on('framenavigated', this.#onFrameNavigated);
+        this.#page.on('framenavigatednewdocument', this.#onFrameNavigated);
         this.#page.on('issue', this.#onIssueAdded);
         this.#page.on('exception', this.#onException);
-        this.#attachFrameNavigatedWithinDocumentListener();
     }
     unsubscribe() {
         this.#seenKeys.clear();
         this.#seenIssues.clear();
-        this.#detachFrameNavigatedWithinDocumentListener();
-        this.#page.off('framenavigated', this.#onFrameNavigated);
+        this.#page.off('framenavigatednewdocument', this.#onFrameNavigated);
         this.#page.off('issue', this.#onIssueAdded);
         this.#page.off('exception', this.#onException);
         if (this.#issueAggregator) {
@@ -252,41 +224,18 @@ class PageEventSubscriber {
             this.#page.emit('uncaughtError', error);
         }
     };
-    // On navigation, we reset issue aggregation.
+    // On navigation, we reset issue aggregation. Puppeteer reports
+    // same-document (SPA) navigations with `framenavigatedsamedocument`
+    // instead, so they do not reset it.
     #onFrameNavigated = (frame) => {
-        // Only split the storage on main frame navigation
+        // Only reset on main frame navigation
         if (frame !== frame.page().mainFrame()) {
-            return;
-        }
-        // Re-attach the listener to the current main frame: a cross-document
-        // navigation may have replaced the frame object, so the reference
-        // captured at construction time would be stale.
-        this.#attachFrameNavigatedWithinDocumentListener();
-        if (this.#pendingSameDocumentNavigation) {
-            this.#pendingSameDocumentNavigation = false;
             return;
         }
         this.#seenKeys.clear();
         this.#seenIssues.clear();
         this.#resetIssueAggregator();
     };
-    // Puppeteer emits this right before the page-level navigation event for
-    // same-document (SPA) navigations, which lets `framenavigated` skip the
-    // issue aggregation reset for those navigations.
-    #onFrameNavigatedWithinDocument = () => {
-        this.#pendingSameDocumentNavigation = true;
-    };
-    #attachFrameNavigatedWithinDocumentListener() {
-        this.#detachFrameNavigatedWithinDocumentListener();
-        this.#frameNavigatedWithinDocumentTarget = this.#page.mainFrame();
-        this.#frameNavigatedWithinDocumentTarget.on(FrameEvent.FrameNavigatedWithinDocument, this.#onFrameNavigatedWithinDocument);
-    }
-    #detachFrameNavigatedWithinDocumentListener() {
-        if (this.#frameNavigatedWithinDocumentTarget) {
-            this.#frameNavigatedWithinDocumentTarget.off(FrameEvent.FrameNavigatedWithinDocument, this.#onFrameNavigatedWithinDocument);
-            this.#frameNavigatedWithinDocumentTarget = undefined;
-        }
-    }
     #onIssueAdded = (inspectorIssue) => {
         try {
             // @ts-expect-error The types are mismatched but they
@@ -296,7 +245,7 @@ class PageEventSubscriber {
             }
             const issue = DevTools.createIssuesFromProtocolIssue(null, 
             // @ts-expect-error Protocol types diverge.
-            inspectorIssue)[0];
+            inspectorIssue, null)[0];
             if (!issue) {
                 logger?.('No issue mapping for the issue: ', inspectorIssue.code);
                 return;

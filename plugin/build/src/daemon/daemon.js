@@ -115,7 +115,7 @@ async function setupMCPServer() {
     void ClearcutLogger.get()?.logServerStart(computeFlagUsage(args, mcpOptions));
     idleTimer?.schedule();
 }
-async function handleRequest(msg) {
+async function handleRequest(msg, signal) {
     try {
         if (msg.method === 'invoke_tool') {
             await started;
@@ -124,9 +124,10 @@ async function handleRequest(msg) {
                 throw new Error('MCP server not initialized');
             }
             const { tool, args } = msg;
+            const callTool = () => active.mcpServer.callTool(tool, args, { signal });
             const result = active.idleTimer
-                ? await active.idleTimer.track(() => active.mcpServer.callTool(tool, args))
-                : await active.mcpServer.callTool(tool, args);
+                ? await active.idleTimer.track(callTool)
+                : await callTool();
             return {
                 success: true,
                 result: JSON.stringify(result),
@@ -185,13 +186,20 @@ async function startSocketServer() {
     }
     return await new Promise((resolve, reject) => {
         server = createServer(socket => {
+            const controller = new AbortController();
             const transport = new PipeTransport(socket, socket, puppeteerLogger);
             transport.onmessage = async (message) => {
                 logger?.('onmessage', message);
-                const response = await handleRequest(JSON.parse(message));
-                transport.send(JSON.stringify(response));
-                socket.end();
+                const response = await handleRequest(JSON.parse(message), controller.signal);
+                if (socket.writable) {
+                    transport.send(JSON.stringify(response));
+                    socket.end();
+                }
             };
+            // Cancels the call if the client leaves first, for example on a timeout.
+            socket.on('close', () => {
+                controller.abort(new Error('Daemon client disconnected'));
+            });
             socket.on('error', error => {
                 logger?.('Socket error:', error);
             });
