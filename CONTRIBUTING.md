@@ -1,9 +1,13 @@
 # How to contribute
 
 > [!NOTE]
-> If you are viewing this on GitHub, the source of truth has moved to [DevTools Frontend (`for_agents/`)](https://chromium.googlesource.com/devtools/devtools-frontend/+/main/for_agents). This GitHub repository is a read-only mirror; please submit code contributions via [Chromium Gerrit](https://chromium-review.googlesource.com/q/project:devtools/devtools-frontend).
+> If you are viewing this on GitHub, the source of truth has moved to [DevTools Frontend (`for_agents/`)](https://chromium.googlesource.com/devtools/devtools-frontend/+/main/for_agents). This GitHub repository is a read-only mirror; please submit code contributions via [Chromium Gerrit](https://chromium-review.googlesource.com/q/project:devtools/devtools-frontend) and [file issues on `crbug.com`](https://issues.chromium.org/issues/new?component=2369434).
 
 We'd love to accept your patches and contributions to this project. For general prerequisites (CLA, community guidelines, Gerrit code review workflow, and checkout instructions), see the [Chrome DevTools Contribution Guide](https://chromium.googlesource.com/devtools/devtools-frontend/+/main/docs/contributing/README.md).
+
+## Reporting issues
+
+Issues are tracked in the [Chromium issue tracker (`Chromium > Platform > DevTools > CD4A`)](https://issues.chromium.org/issues?q=componentid:2369434). To report a bug or request a feature, [file an issue on `crbug.com`](https://issues.chromium.org/issues/new?component=2369434).
 
 ## Development process
 
@@ -28,12 +32,22 @@ Review `CHANGELOG.md` and `git diff`, run `npm run test` and
 `chore(main): release chrome-devtools-mcp <version>` title and
 `Bug: none` / `Skip-Node-Modules-Check: version bump only` footers.
 
+Once the CL lands and Copybara mirrors it to
+[ChromeDevTools/chrome-devtools-mcp](https://github.com/ChromeDevTools/chrome-devtools-mcp),
+create the `chrome-devtools-mcp-v<version>` tag on the mirror using the `gh` CLI
+wrapper (requires `gh auth login`):
+
+```sh
+cd for_agents
+npm run release:tag -- --dry-run
+npm run release:tag
+```
+
 ### How to update the Lighthouse dependency
 
-- Check out the corresponding Lighthouse repository revision to `../lighthouse` relative to `for_agents/`.
-- Run `npm run update-lighthouse` from `for_agents/` (Note: Lighthouse requires `yarn`) to rebuild `src/third_party/lighthouse-devtools-mcp-bundle.js` and `src/third_party/LIGHTHOUSE_MCP_BUNDLE_THIRD_PARTY_NOTICES`.
+- `lighthouse-devtools-mcp-bundle.js` and `LIGHTHOUSE_MCP_BUNDLE_THIRD_PARTY_NOTICES` live in `../front_end/third_party/lighthouse/` and are updated together with Chromium's Lighthouse roll (see `../front_end/third_party/lighthouse/README.chromium`).
 - Update `src/third_party/lighthouse-devtools-mcp-bundle.d.ts` if any vendored Lighthouse types changed (the `lighthouse` npm package is no longer in `package.json`).
-- Commit the updated bundle and notices. If new dependencies are added via the bundle, update the snapshot with `npm run test:update-snapshots -- tests/third_party_notices.test.ts`.
+- If new dependencies are added via the bundle, update the snapshot with `npm run test:update-snapshots -- tests/third_party_notices.test.ts`.
 
 ## Installation
 
@@ -127,7 +141,7 @@ export const scenario: TestScenario = {
 
 ## Restrictions on JSON schema
 
-- no .nullable(), no .object() types. Enforced by the `@local/enforce-zod-schema` ESLint rule.
+- no .nullable(), no .object() types. Enforced by the `@devtools/enforce-zod-schema` ESLint rule.
 - represent complex object as a short formatted string.
 
 ## Syncing from DevTools Frontend to GitHub

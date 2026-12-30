@@ -1,8 +1,6 @@
-/**
- * @license
- * Copyright 2025 Google LLC
- * SPDX-License-Identifier: Apache-2.0
- */
+// Copyright 2025 The Chromium Authors
+// Use of this source code is governed by a BSD-style license that can be
+// found in the LICENSE file.
 
 // The light bundle that the server loads at startup: MCP SDK, zod, ajv and
 // small modules. Puppeteer and DevTools frontend code belong in browser.ts,
@@ -53,7 +51,9 @@ export type ShapeOutput<T extends zod.ZodRawShape> = zod.output<
   zod.ZodObject<T>
 >;
 
-export {default as ajv} from 'ajv';
+// Reuse the ajv 8 that the MCP SDK already bundles, so that the server ships
+// only one ajv.
+export {Ajv as ajv} from '@modelcontextprotocol/server/validators/ajv';
 export type {JSONSchema7, JSONSchema7Definition} from 'json-schema';
 export {
   DisposableStack,
