@@ -1,8 +1,6 @@
-/**
- * @license
- * Copyright 2025 Google LLC
- * SPDX-License-Identifier: Apache-2.0
- */
+// Copyright 2025 The Chromium Authors
+// Use of this source code is governed by a BSD-style license that can be
+// found in the LICENSE file.
 var __addDisposableResource = (this && this.__addDisposableResource) || function (env, value, async) {
     if (value !== null && value !== void 0) {
         if (typeof value !== "object" && typeof value !== "function") throw new TypeError("Object expected.");
@@ -60,14 +58,14 @@ import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { isDeepStrictEqual } from 'node:util';
+import { ServiceWorkerCollector } from './collectors/ServiceWorkerCollector.js';
 import { overrideDevToolsGlobals } from './devtools/DevtoolsUtils.js';
 import { McpPage } from './McpPage.js';
-import { ServiceWorkerCollector } from './collectors/ServiceWorkerCollector.js';
-import { Mutex } from './third_party/index.js';
+import { McpWorker } from './McpWorker.js';
 import { Locator, } from './third_party/browser.js';
+import { Mutex } from './third_party/index.js';
 import { ToolCategory } from './tools/categories.js';
 import { CLOSE_PAGE_ERROR, isCapabilityEnabled, } from './tools/ToolDefinition.js';
-import { McpWorker } from './McpWorker.js';
 import { fileUrlToPathWithPosixFallback, getTempFilePath, resolveCanonicalPath, } from './utils/files.js';
 import { escapeForLog, redactUrlForLogging } from './utils/logger.js';
 import { fetchWithValidatedRedirects, validateUrlNotBlocked, } from './utils/network.js';
@@ -310,8 +308,8 @@ export class McpContext {
      * changed since the last call (e.g. after a reconnect), all
      * browser-dependent state is rebuilt for the new browser.
      */
-    async ensureBrowser() {
-        const browser = await this.#options.getBrowser();
+    async ensureBrowser(deadline) {
+        const browser = await this.#options.getBrowser(deadline);
         if (browser === this.#browser && this.#browserReady) {
             // Joins a still pending initialization instead of handing out
             // half-initialized state.

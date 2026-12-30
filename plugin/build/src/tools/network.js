@@ -1,8 +1,6 @@
-/**
- * @license
- * Copyright 2025 Google LLC
- * SPDX-License-Identifier: Apache-2.0
- */
+// Copyright 2025 The Chromium Authors
+// Use of this source code is governed by a BSD-style license that can be
+// found in the LICENSE file.
 import fs from 'node:fs/promises';
 import { NetworkOverridesFormatter } from '../formatters/NetworkOverridesFormatter.js';
 import { zod } from '../third_party/index.js';
@@ -189,7 +187,7 @@ const mockFilterSchema = {
         .describe('Restrict requests and stored mock filters to this resource type. Omit to inspect/remove all types or configure a mock for any type.'),
 };
 const mockNetworkSchema = zod
-    // eslint-disable-next-line @local/enforce-zod-schema -- Flat parameters.
+    // eslint-disable-next-line @devtools/enforce-zod-schema -- Flat parameters.
     .object({
     ...mockFilterSchema,
     abort: zod

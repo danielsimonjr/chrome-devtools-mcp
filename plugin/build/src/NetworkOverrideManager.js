@@ -1,8 +1,6 @@
-/**
- * @license
- * Copyright 2026 Google LLC
- * SPDX-License-Identifier: Apache-2.0
- */
+// Copyright 2026 The Chromium Authors
+// Use of this source code is governed by a BSD-style license that can be
+// found in the LICENSE file.
 var __addDisposableResource = (this && this.__addDisposableResource) || function (env, value, async) {
     if (value !== null && value !== void 0) {
         if (typeof value !== "object" && typeof value !== "function") throw new TypeError("Object expected.");
@@ -57,9 +55,9 @@ var __disposeResources = (this && this.__disposeResources) || (function (Suppres
 });
 import path from 'node:path';
 import { URLPattern } from './third_party/cli.js';
-import { fetchWithValidatedRedirects, getRedirectHeaders, validateNetworkUrl, } from './utils/network.js';
 import { Mutex } from './third_party/index.js';
 import { logger, redactUrlForLogging } from './utils/logger.js';
+import { fetchWithValidatedRedirects, getRedirectHeaders, validateNetworkUrl, } from './utils/network.js';
 import { getFilterableResourceType } from './utils/resourceType.js';
 const DEFAULT_URL_PATTERN = '*://*:*/*';
 const CONTENT_TYPES = {

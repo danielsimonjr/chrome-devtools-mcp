@@ -1,8 +1,6 @@
-/**
- * @license
- * Copyright 2025 Google LLC
- * SPDX-License-Identifier: Apache-2.0
- */
+// Copyright 2025 The Chromium Authors
+// Use of this source code is governed by a BSD-style license that can be
+// found in the LICENSE file.
 var __addDisposableResource = (this && this.__addDisposableResource) || function (env, value, async) {
     if (value !== null && value !== void 0) {
         if (typeof value !== "object" && typeof value !== "function") throw new TypeError("Object expected.");
@@ -59,8 +57,9 @@ import { loadBrowser, zod } from '../third_party/index.js';
 import { parseKey, throwIfInvalidKey } from '../utils/keyboard.js';
 import { logger } from '../utils/logger.js';
 import { raceWithSignal } from '../utils/raceWithSignal.js';
+import { zodTransform } from '../utils/zod.js';
 import { ToolCategory } from './categories.js';
-import { definePageTool, zodTransform, } from './ToolDefinition.js';
+import { definePageTool, } from './ToolDefinition.js';
 const dblClickSchema = zod
     .boolean()
     .optional()
@@ -536,7 +535,7 @@ export const fillForm = definePageTool(() => ({
     schema: {
         elements: zod
             .array(
-        /* eslint-disable @local/enforce-zod-schema */
+        /* eslint-disable @devtools/enforce-zod-schema */
         zod
             .object({
             uid: zod.string().describe('The uid of the element to fill out'),

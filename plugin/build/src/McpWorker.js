@@ -1,8 +1,6 @@
-/**
- * @license
- * Copyright 2026 Google LLC
- * SPDX-License-Identifier: Apache-2.0
- */
+// Copyright 2026 The Chromium Authors
+// Use of this source code is governed by a BSD-style license that can be
+// found in the LICENSE file.
 /**
  * Short id prefix that labels a worker's type in its id, e.g. `sw-1` for a
  * service worker. The numeric part comes from a single shared counter, so the

@@ -1,8 +1,6 @@
-/**
- * @license
- * Copyright 2025 Google LLC
- * SPDX-License-Identifier: Apache-2.0
- */
+// Copyright 2025 The Chromium Authors
+// Use of this source code is governed by a BSD-style license that can be
+// found in the LICENSE file.
 import path from 'node:path';
 import { NetworkOverridesFormatter } from '../formatters/NetworkOverridesFormatter.js';
 import { generateReport, zod, } from '../third_party/index.js';
@@ -11,9 +9,10 @@ import { startTrace } from './performance.js';
 import { definePageTool, } from './ToolDefinition.js';
 // Kept in sync with `constants.userAgents` in Lighthouse's
 // core/config/constants.js, which `lighthouse:default` and the `desktop`
-// preset use. The bundle in src/third_party only re-exports the runner
-// entrypoints, so these cannot be imported and are mirrored here alongside the
-// screen emulation metrics below. Refresh via scripts/update-lighthouse.ts.
+// preset use. The bundle in front_end/third_party/lighthouse only re-exports
+// the runner entrypoints, so these cannot be imported and are mirrored here
+// alongside the screen emulation metrics below. Refresh when rolling
+// front_end/third_party/lighthouse.
 const MOBILE_USER_AGENT = 'Mozilla/5.0 (Linux; Android 11; moto g power (2022)) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/136.0.0.0 Mobile Safari/537.36';
 const DESKTOP_USER_AGENT = 'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/136.0.0.0 Safari/537.36';
 // Caps the number of DOM nodes returned inline per failing audit to keep the

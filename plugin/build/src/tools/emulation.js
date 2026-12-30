@@ -1,13 +1,11 @@
-/**
- * @license
- * Copyright 2025 Google LLC
- * SPDX-License-Identifier: Apache-2.0
- *
- */
+// Copyright 2025 The Chromium Authors
+// Use of this source code is governed by a BSD-style license that can be
+// found in the LICENSE file.
 import { PredefinedNetworkConditions, zod } from '../third_party/index.js';
 import { FORCED_COLORS_VALUES, PREFERS_CONTRAST_VALUES, PREFERS_REDUCED_MOTION_VALUES, } from '../types.js';
+import { zodTransform } from '../utils/zod.js';
 import { ToolCategory } from './categories.js';
-import { definePageTool, geolocationTransform, viewportTransform, zodTransform, } from './ToolDefinition.js';
+import { definePageTool, geolocationTransform, viewportTransform, } from './ToolDefinition.js';
 function headerStringTransform(value) {
     if (value === undefined) {
         return undefined;

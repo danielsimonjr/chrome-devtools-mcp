@@ -1,14 +1,12 @@
-/**
- * @license
- * Copyright 2025 Google LLC
- * SPDX-License-Identifier: Apache-2.0
- */
-import { DEFAULT_MAX_NAVIGATION_SAVED } from '../collectors/constants.js';
-import { parseDurationMs } from '../utils/duration.js';
+// Copyright 2025 The Chromium Authors
+// Use of this source code is governed by a BSD-style license that can be
+// found in the LICENSE file.
 import os from 'node:os';
 import path from 'node:path';
-import { getCategoryOptions, getCategoryOptionsForViaCli, } from './category-options.js';
+import { DEFAULT_MAX_NAVIGATION_SAVED } from '../collectors/constants.js';
+import { parseDurationMs } from '../utils/duration.js';
 import { getBrowserOptions } from './browser-options.js';
+import { getCategoryOptions, getCategoryOptionsForViaCli, } from './category-options.js';
 import { puppeteerOptions, } from './puppeteer-options.js';
 import { toolOptions } from './tool-options.js';
 export const DEFAULT_FILESYSTEM_ROOT = [os.tmpdir()];
@@ -86,17 +84,6 @@ export const mcpOptions = {
         default: false,
         describe: 'Whether to enable interoperability tools',
         hidden: true,
-        reloadable: true,
-    },
-    experimentalScreencast: {
-        type: 'boolean',
-        default: false,
-        describe: 'Use the legacy ffmpeg-based screencast implementation instead of the built-in Chrome recorder. Install ffmpeg https://www.ffmpeg.org/download.html and ensure it is available in the MCP server PATH. This option is deprecated and will be removed in favour of dependency-free screencast commands that are available by default.',
-        reloadable: true,
-    },
-    experimentalFfmpegPath: {
-        type: 'string',
-        describe: 'Path to ffmpeg executable for legacy screencast recording (requires --experimentalScreencast).',
         reloadable: true,
     },
     screencastFps: {
@@ -352,7 +339,6 @@ export const CONFLICTING_ARGS = [
 ];
 export const IMPLICATIONS = [
     ['wsHeaders', 'wsEndpoint'],
-    ['experimentalFfmpegPath', 'experimentalScreencast'],
 ];
 export function withoutDefaults(options) {
     const result = {};
