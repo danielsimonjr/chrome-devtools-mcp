@@ -5,6 +5,11 @@ and release-please rewrites it on every release, so a fork entry there conflicts
 
 ## Unreleased (fork)
 
+### Fixed
+
+- Move the fork instructions here and restore the upstream ESLint configuration.
+  The 1.17.0 sync can now merge the new instructions and remove the obsolete configuration.
+
 ### Changed
 
 - **The fork builds the runtime with `.fork/build-runtime.mjs`.** Upstream 1.16.0 became a mirror of
