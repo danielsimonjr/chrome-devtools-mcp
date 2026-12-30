@@ -1,8 +1,6 @@
-/**
- * @license
- * Copyright 2026 Google LLC
- * SPDX-License-Identifier: Apache-2.0
- */
+// Copyright 2026 The Chromium Authors
+// Use of this source code is governed by a BSD-style license that can be
+// found in the LICENSE file.
 var __addDisposableResource = (this && this.__addDisposableResource) || function (env, value, async) {
     if (value !== null && value !== void 0) {
         if (typeof value !== "object" && typeof value !== "function") throw new TypeError("Object expected.");
@@ -55,18 +53,19 @@ var __disposeResources = (this && this.__disposeResources) || (function (Suppres
     var e = new Error(message);
     return e.name = "SuppressedError", e.error = error, e.suppressed = suppressed, e;
 });
+import { pathToFileURL } from 'node:url';
+import { isDeepStrictEqual } from 'node:util';
+import { BROWSER_CONNECTION_TIMEOUT_MS as TOOL_CALL_TIMEOUT_MS } from './config/browser-options.js';
+import { categoryToFlagName } from './config/category-options.js';
 import { ClearcutLogger } from './telemetry/ClearcutLogger.js';
 import { DisposableStack, ProtocolError, ProtocolErrorCode, zod, } from './third_party/index.js';
 import { labels } from './tools/categories.js';
-import { categoryToFlagName } from './config/category-options.js';
 import { isAvailableInMode, isBrowserlessTool, isPageScopedTool, isSlimTool, } from './tools/ToolDefinition.js';
 import { getErrorMessage, toError } from './utils/errorHandling.js';
 import { fileUrlToPathWithPosixFallback } from './utils/files.js';
 import { logger } from './utils/logger.js';
 import { raceWithSignal } from './utils/raceWithSignal.js';
 import { raceWithTimeout } from './utils/raceWithTimeout.js';
-import { pathToFileURL } from 'node:url';
-import { isDeepStrictEqual } from 'node:util';
 import { isLocalBrowserEndpoint } from './utils/url.js';
 /**
  * Upper bound on how long a tool call may wait to acquire the browser
@@ -81,7 +80,7 @@ import { isLocalBrowserEndpoint } from './utils/url.js';
  * WebSocket keep-alive configured in BrowserManager#connect(), which rejects
  * the in-flight CDP calls and fires `disconnected`.
  */
-export const TOOL_CALL_TIMEOUT_MS = 60_000;
+export { TOOL_CALL_TIMEOUT_MS };
 class ToolCallTimeoutError extends Error {
 }
 let responseFactory;
@@ -325,14 +324,11 @@ export class ToolHandler {
         return await response.handle(context, this.#dataFormat(this.#config.resolved));
     }
     async #runBrowserTool(tool, params, response, context, signal, onTelemetryData) {
-        // ensureBrowser() has no cancellation mechanism, so this timeout only
-        // stops us from waiting — the attempt itself keeps running abandoned.
-        // abandonPendingBrowserAttemptOnTimeout() tells BrowserManager to
-        // discard that attempt if it succeeds later instead of handing it to a
-        // subsequent caller — see BrowserManager#abandonPendingAttempt()'s doc
-        // comment for the full mechanism.
-        const browser = await raceWithTimeout(context.ensureBrowser(), {
-            timeoutMs: TOOL_CALL_TIMEOUT_MS,
+        // The manager uses the same deadline for the opening WebSocket handshake.
+        // If other initialization work outlives it, discard the abandoned attempt.
+        const deadline = performance.now() + TOOL_CALL_TIMEOUT_MS;
+        const browser = await raceWithTimeout(context.ensureBrowser(deadline), {
+            timeoutMs: Math.ceil(deadline - performance.now()),
             createError: () => this.#connectionTimeoutError(),
             signal,
             onTimeout: () => this.abandonPendingBrowserAttemptOnTimeout(),

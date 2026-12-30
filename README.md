@@ -8,7 +8,7 @@ Model-Context-Protocol (MCP) server and as a [CLI][cli]. Both give your AI
 coding assistant access to the full power of Chrome DevTools for reliable
 automation, in-depth debugging, and performance analysis.
 
-[Tool reference][tool-reference] | [CLI][cli] | [Skills][skills] | [Changelog][changelog] | [Contributing][contributing] | [Troubleshooting][troubleshooting] | [Design Principles][design-principles]
+[Tool reference][tool-reference] | [CLI][cli] | [Skills][skills] | [Changelog][changelog] | [Contributing][contributing] | [Issues][issues] | [Troubleshooting][troubleshooting] | [Design Principles][design-principles]
 
 ## Key features
 
@@ -187,6 +187,12 @@ If you are developing agentic tooling and want to provide an integrated browser 
 
 For a reference implementation, see the [Gemini CLI browser agent documentation](https://geminicli.com/docs/core/subagents/#browser-agent).
 
+## Contributing and reporting issues
+
+The source code lives in [`for_agents/` in DevTools Frontend](https://chromium.googlesource.com/devtools/devtools-frontend/+/main/for_agents); the GitHub repository is a read-only mirror. See [`CONTRIBUTING.md`][contributing] for contribution instructions.
+
+Issues are tracked in the [Chromium issue tracker (`Chromium > Platform > DevTools > CD4A`)][issues]. To report a bug or request a feature, [file an issue on `crbug.com`](https://issues.chromium.org/issues/new?component=2369434).
+
 [advanced-usage-guide]: ./docs/advanced-usage.md
 [changelog]: ./CHANGELOG.md
 [cli]: ./docs/cli.md
@@ -194,6 +200,7 @@ For a reference implementation, see the [Gemini CLI browser agent documentation]
 [configuration-guide]: ./docs/configuration.md
 [contributing]: ./CONTRIBUTING.md
 [design-principles]: ./docs/design-principles.md
+[issues]: https://issues.chromium.org/issues?q=componentid:2369434
 [skills]: #skills
 [slim-tool-reference]: ./docs/slim-tool-reference.md
 [tool-reference]: ./docs/tool-reference.md

@@ -1,11 +1,9 @@
-/**
- * @license
- * Copyright 2025 Google LLC
- * SPDX-License-Identifier: Apache-2.0
- */
-import { disposeConsoleMessageArgs, UncaughtError } from './PageCollector.js';
+// Copyright 2025 The Chromium Authors
+// Use of this source code is governed by a BSD-style license that can be
+// found in the LICENSE file.
 import { createIdGenerator, stableIdSymbol, } from '../utils/id.js';
 import { logger } from '../utils/logger.js';
+import { disposeConsoleMessageArgs, UncaughtError } from './PageCollector.js';
 const CHROME_EXTENSION_PREFIX = 'chrome-extension://';
 /**
  * Subscribes to one service worker target. All listeners are attached to the

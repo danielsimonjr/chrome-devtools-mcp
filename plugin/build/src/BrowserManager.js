@@ -1,8 +1,6 @@
-/**
- * @license
- * Copyright 2025 Google LLC
- * SPDX-License-Identifier: Apache-2.0
- */
+// Copyright 2025 The Chromium Authors
+// Use of this source code is governed by a BSD-style license that can be
+// found in the LICENSE file.
 var __addDisposableResource = (this && this.__addDisposableResource) || function (env, value, async) {
     if (value !== null && value !== void 0) {
         if (typeof value !== "object" && typeof value !== "function") throw new TypeError("Object expected.");
@@ -60,6 +58,7 @@ import { execSync } from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import { BROWSER_CONNECTION_TIMEOUT_MS } from './config/browser-options.js';
 import { loadBrowser, Mutex } from './third_party/index.js';
 import { devToolsActivePortPermissionError } from './utils/errorHandling.js';
 import { logger, puppeteerLogger, redactConnectOptionsForLogging, } from './utils/logger.js';
@@ -216,11 +215,12 @@ export class BrowserManager {
             cause: error,
         });
     }
-    async ensureBrowser() {
+    /** Uses the caller's monotonic deadline for a new WebSocket handshake. */
+    async ensureBrowser(deadline = performance.now() + BROWSER_CONNECTION_TIMEOUT_MS) {
         if (this.#initPromise) {
             return await this.#initPromise;
         }
-        const initPromise = this.#ensureBrowserLocked();
+        const initPromise = this.#ensureBrowserLocked(deadline);
         this.#initPromise = initPromise;
         try {
             return await initPromise;
@@ -231,7 +231,7 @@ export class BrowserManager {
             }
         }
     }
-    async #ensureBrowserLocked() {
+    async #ensureBrowserLocked(deadline) {
         const env_1 = { stack: [], error: void 0, hasError: false };
         try {
             if (this.#closingCount > 0) {
@@ -254,7 +254,7 @@ export class BrowserManager {
                 throw new Error('Connection attempt was abandoned before it completed.');
             }
             if (!this.#browser?.connected) {
-                await this.#initBrowser(() => this.#closingCount > 0 || this.#browserAttempt !== attempt);
+                await this.#initBrowser(() => this.#closingCount > 0 || this.#browserAttempt !== attempt, deadline);
             }
             if (this.#closingCount > 0 ||
                 this.#browserAttempt !== attempt ||
@@ -297,11 +297,11 @@ export class BrowserManager {
         this.#initPromise = undefined;
         this.#forgetCurrentBrowser();
     }
-    async #initBrowser(isAborted) {
+    async #initBrowser(isAborted, deadline) {
         if (this.#config.resolved.browserUrl ||
             this.#config.resolved.wsEndpoint ||
             this.#config.resolved.autoConnect) {
-            return await this.#connect(isAborted);
+            return await this.#connect(isAborted, deadline);
         }
         return await this.#launch();
     }
@@ -409,7 +409,7 @@ export class BrowserManager {
             throw error;
         }
     }
-    async #connect(isAborted) {
+    async #connect(isAborted, deadline) {
         const { browserUrl: browserURL, wsEndpoint, wsHeaders, autoConnect: isAutoConnect, userDataDir, blockedUrlPattern: blocklist, allowedUrlPattern: allowlist, categoryExtensions: enableExtensions, } = this.#config.resolved;
         // Important: only pass channel, if autoConnect is true.
         const channel = isAutoConnect ? this.#config.resolved.channel : undefined;
@@ -487,7 +487,20 @@ export class BrowserManager {
         logger?.('Connecting Puppeteer to ', JSON.stringify(redactConnectOptionsForLogging(connectOptions)));
         const puppeteer = await loadPuppeteer();
         try {
-            const connected = await this.#connectWithRetry(puppeteer, connectOptions, isAborted);
+            const connected = await this.#connectWithRetry(puppeteer, {
+                ...connectOptions,
+                wsOptions: {
+                    ...connectOptions.wsOptions,
+                    // Puppeteer reads this when it opens the socket, after endpoint discovery.
+                    get handshakeTimeout() {
+                        const remaining = deadline - performance.now();
+                        if (remaining <= 0) {
+                            throw new Error('Browser connection timed out before starting the WebSocket handshake.');
+                        }
+                        return Math.ceil(remaining);
+                    },
+                },
+            }, isAborted, deadline);
             logger?.('Connected Puppeteer');
             this.#browserMode = 'connected';
             this.#browser = connected;
@@ -505,12 +518,10 @@ export class BrowserManager {
         }
     }
     /**
-     * Calls puppeteer.connect() and retries it with backoff (250ms, then 500ms)
-     * only while the failure has a transient leaf code. Permanent errors, the
-     * last transient error, and any error after the attempt was closed or
-     * abandoned are rethrown unchanged.
+     * Retries transient connect failures with backoff (250ms, then 500ms) while
+     * the attempt is active and has time for another retry.
      */
-    async #connectWithRetry(puppeteer, connectOptions, isAborted) {
+    async #connectWithRetry(puppeteer, connectOptions, isAborted, deadline) {
         for (let attempt = 1;; attempt++) {
             try {
                 return await puppeteer.connect(connectOptions);
@@ -521,9 +532,12 @@ export class BrowserManager {
                     throw error;
                 }
                 const delay = CONNECT_RETRY_BASE_DELAY_MS * 2 ** (attempt - 1);
+                if (performance.now() + delay >= deadline) {
+                    throw error;
+                }
                 logger?.(`Connect attempt ${attempt} failed with ${code}, retrying in ${delay}ms`);
                 await new Promise(resolve => setTimeout(resolve, delay));
-                if (isAborted()) {
+                if (isAborted() || performance.now() >= deadline) {
                     throw error;
                 }
             }

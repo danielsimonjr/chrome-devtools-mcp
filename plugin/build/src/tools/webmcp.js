@@ -1,11 +1,10 @@
-/**
- * @license
- * Copyright 2026 Google LLC
- * SPDX-License-Identifier: Apache-2.0
- */
+// Copyright 2026 The Chromium Authors
+// Use of this source code is governed by a BSD-style license that can be
+// found in the LICENSE file.
 import { zod } from '../third_party/index.js';
+import { zodTransform } from '../utils/zod.js';
 import { ToolCategory } from './categories.js';
-import { definePageTool, jsonObjectTransform, zodTransform, } from './ToolDefinition.js';
+import { definePageTool, jsonObjectTransform, } from './ToolDefinition.js';
 export const listWebMcpTools = definePageTool(() => ({
     name: 'list_webmcp_tools',
     description: `Lists all WebMCP tools the page exposes (excluding debugging tools, which are exposed via 'list_3p_developer_tools').`,
@@ -47,7 +46,9 @@ export const executeWebMcpTool = definePageTool(() => ({
         if (!tool) {
             throw new Error(`Tool ${toolName} not found`);
         }
-        const { status, output, errorText, exception } = await tool.execute(input);
+        const { status, output, errorText, exception } = await tool.execute(input, {
+            signal: request.signal,
+        });
         const error = exception?.description ?? exception?.value ?? errorText;
         response.appendResponseLine(JSON.stringify({ status, output, error }, null, 2));
     },

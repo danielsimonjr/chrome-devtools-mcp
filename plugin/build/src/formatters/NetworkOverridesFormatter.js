@@ -1,8 +1,6 @@
-/**
- * @license
- * Copyright 2026 Google LLC
- * SPDX-License-Identifier: Apache-2.0
- */
+// Copyright 2026 The Chromium Authors
+// Use of this source code is governed by a BSD-style license that can be
+// found in the LICENSE file.
 const MEASUREMENT_WARNING = 'Network mocks disable the page HTTP cache and intercept every request. ' +
     'Replacement resources use altered delivery paths; these timings do not ' +
     'represent normal production loading. Compare baseline and candidate using ' +

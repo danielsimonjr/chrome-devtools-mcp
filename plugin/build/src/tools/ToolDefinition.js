@@ -1,8 +1,6 @@
-/**
- * @license
- * Copyright 2025 Google LLC
- * SPDX-License-Identifier: Apache-2.0
- */
+// Copyright 2025 The Chromium Authors
+// Use of this source code is governed by a BSD-style license that can be
+// found in the LICENSE file.
 import { categoryToFlagName } from '../config/category-options.js';
 import { zod } from '../third_party/index.js';
 export function defineTool(definition) {
@@ -46,31 +44,6 @@ export const CLOSE_PAGE_ERROR = 'The last open page cannot be closed. It is fine
 export const pageIdSchema = {
     pageId: zod.number().describe('Targets a specific page by ID.'),
 };
-export function zodTransform(transform) {
-    return (arg, ctx) => {
-        try {
-            return transform(arg);
-        }
-        catch (error) {
-            if (error instanceof zod.ZodError) {
-                for (const issue of error.issues) {
-                    ctx.addIssue({
-                        code: 'custom',
-                        message: issue.message,
-                        path: issue.path,
-                    });
-                }
-            }
-            else {
-                ctx.addIssue({
-                    code: 'custom',
-                    message: error instanceof Error ? error.message : String(error),
-                });
-            }
-            return zod.NEVER;
-        }
-    };
-}
 export const timeoutSchema = {
     timeout: zod
         .number()
@@ -89,7 +62,7 @@ const decimalStringSchema = zod
     .string()
     .regex(/^[+-]?\d+(\.\d+)?$/, 'Expected a number')
     .pipe(zod.coerce.number());
-/* eslint-disable @local/enforce-zod-schema */
+/* eslint-disable @devtools/enforce-zod-schema */
 const geolocationSchema = zod.object({
     latitude: decimalStringSchema.pipe(zod.number().min(-90).max(90)),
     longitude: decimalStringSchema.pipe(zod.number().min(-180).max(180)),
@@ -109,7 +82,7 @@ const viewportSchema = zod.object({
     isLandscape: zod.boolean().optional(),
     hasTouch: zod.boolean().optional(),
 });
-/* eslint-enable @local/enforce-zod-schema */
+/* eslint-enable @devtools/enforce-zod-schema */
 export function viewportTransform(arg) {
     if (!arg) {
         return undefined;

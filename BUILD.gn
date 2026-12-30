@@ -1,5 +1,6 @@
-# Copyright 2026 Google LLC
-# SPDX-License-Identifier: Apache-2.0
+# Copyright 2026 The Chromium Authors
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
 
 group("for_agents") {
   testonly = true
@@ -7,7 +8,7 @@ group("for_agents") {
     ":devtools_deps",
     "src:all",
     "tests",
-    "tests:chrome_devtools_mcp_tests",
+    "tests:devtools_for_agents_tests",
   ]
 }
 
@@ -16,6 +17,5 @@ group("devtools_deps") {
     "../front_end/entrypoints/formatter_worker:worker_entrypoint",
     "../front_end/entrypoints/heap_snapshot_worker:worker_entrypoint",
     "../front_end/models/issues_manager:descriptions",
-    "../mcp",
   ]
 }

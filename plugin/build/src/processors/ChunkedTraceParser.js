@@ -1,8 +1,6 @@
-/**
- * @license
- * Copyright 2026 Google LLC
- * SPDX-License-Identifier: Apache-2.0
- */
+// Copyright 2026 The Chromium Authors
+// Use of this source code is governed by a BSD-style license that can be
+// found in the LICENSE file.
 const DEFAULT_EVENTS_PER_BATCH = 10_000;
 const DEFAULT_MAX_BATCH_BYTES = 32 * 1024 * 1024;
 // ASCII character byte constants used by the state machine.

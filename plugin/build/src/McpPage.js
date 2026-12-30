@@ -1,8 +1,6 @@
-/**
- * @license
- * Copyright 2025 Google LLC
- * SPDX-License-Identifier: Apache-2.0
- */
+// Copyright 2025 The Chromium Authors
+// Use of this source code is governed by a BSD-style license that can be
+// found in the LICENSE file.
 var __addDisposableResource = (this && this.__addDisposableResource) || function (env, value, async) {
     if (value !== null && value !== void 0) {
         if (typeof value !== "object" && typeof value !== "function") throw new TypeError("Object expected.");
@@ -55,14 +53,14 @@ var __disposeResources = (this && this.__disposeResources) || (function (Suppres
     var e = new Error(message);
     return e.name = "SuppressedError", e.error = error, e.suppressed = suppressed, e;
 });
+import { ConsoleCollector, NetworkCollector, } from './collectors/PageCollector.js';
 import { DevToolsCommentBridge } from './devtools/DevToolsCommentBridge.js';
 import { createTargetUniverse, } from './devtools/DevtoolsUtils.js';
-import { ConsoleCollector, NetworkCollector, } from './collectors/PageCollector.js';
 import { LogpointManager } from './LogpointManager.js';
-import { TextSnapshot } from './TextSnapshot.js';
 import { NetworkOverrideManager, } from './NetworkOverrideManager.js';
-import { lighthouseNavigation, lighthouseSnapshot, PredefinedNetworkConditions, } from './third_party/index.js';
+import { TextSnapshot } from './TextSnapshot.js';
 import { DevTools, } from './third_party/browser.js';
+import { lighthouseNavigation, lighthouseSnapshot, PredefinedNetworkConditions, } from './third_party/index.js';
 import { getErrorMessage } from './utils/errorHandling.js';
 import { logger } from './utils/logger.js';
 import { getNetworkMultiplierFromString, WaitForHelper, } from './utils/WaitForHelper.js';
@@ -801,12 +799,12 @@ export class McpPage {
         const manager = await this.#getNetworkOverrideManagerForChanges();
         return await manager.remove(filter);
     }
-    async executeThirdPartyDeveloperTool(toolName, params, response) {
+    async executeThirdPartyDeveloperTool(toolName, params, response, options) {
         const webmcpTool = this.pptrPage.webmcp
             .tools()
             .find(t => t.name === toolName && isDebuggingWebMcpTool(t));
         if (webmcpTool) {
-            const { status, output, errorText, exception } = await webmcpTool.execute(params);
+            const { status, output, errorText, exception } = await webmcpTool.execute(params, { signal: options?.signal });
             if (status !== 'Completed') {
                 const error = exception?.description ?? exception?.value ?? errorText;
                 throw new Error(error ? String(error) : `Tool execution failed: ${status}`);

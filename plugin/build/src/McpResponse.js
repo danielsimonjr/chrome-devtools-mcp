@@ -1,8 +1,7 @@
-/**
- * @license
- * Copyright 2025 Google LLC
- * SPDX-License-Identifier: Apache-2.0
- */
+// Copyright 2025 The Chromium Authors
+// Use of this source code is governed by a BSD-style license that can be
+// found in the LICENSE file.
+import { UncaughtError } from './collectors/PageCollector.js';
 import { CommentFormatter, } from './formatters/CommentFormatter.js';
 import { ConsoleFormatter } from './formatters/ConsoleFormatter.js';
 import { CssFormatter, resolveContainerQueries, } from './formatters/CssFormatter.js';
@@ -11,13 +10,12 @@ import { IssueFormatter } from './formatters/IssueFormatter.js';
 import { NetworkFormatter } from './formatters/NetworkFormatter.js';
 import { SnapshotFormatter } from './formatters/SnapshotFormatter.js';
 import { WebAuthnFormatter } from './formatters/WebAuthnFormatter.js';
-import { UncaughtError } from './collectors/PageCollector.js';
+import { getCustomTrackOutput, getInsightOutput, getTraceSummary, } from './processors/PerformanceTrace.js';
 import { TextSnapshot } from './TextSnapshot.js';
-import { getToonEncode, getGcfEncode, } from './third_party/index.js';
 import { DevTools, } from './third_party/browser.js';
+import { getToonEncode, getGcfEncode, } from './third_party/index.js';
 import { handleDialog, listPages } from './tools/pages.js';
 import { LIST_CONSOLE_MESSAGES_TOOL_NAME } from './tools/toolNames.js';
-import { getInsightOutput, getTraceSummary, } from './processors/PerformanceTrace.js';
 import { stableIdSymbol } from './utils/id.js';
 import { paginate } from './utils/pagination.js';
 import { getFilterableResourceType } from './utils/resourceType.js';
@@ -36,6 +34,7 @@ export class McpResponse {
     #attachedConsoleMessageServiceWorkerId;
     #attachedTraceSummary;
     #attachedTraceInsight;
+    #attachedTraceCustomTrack;
     #attachedLighthouseResult;
     #textResponseLines = [];
     #images = [];
@@ -174,6 +173,12 @@ export class McpResponse {
             trace,
             insightSetId,
             insightName,
+        };
+    }
+    attachTraceCustomTrack(trace, options) {
+        this.#attachedTraceCustomTrack = {
+            trace,
+            options,
         };
     }
     attachLighthouseResult(result) {
@@ -578,6 +583,7 @@ export class McpResponse {
             detailedNetworkRequest,
             networkRequests,
             traceInsight: this.#attachedTraceInsight,
+            traceCustomTrack: this.#attachedTraceCustomTrack,
             traceSummary: this.#attachedTraceSummary,
             extensions,
             lighthouseResult: this.#attachedLighthouseResult,
@@ -825,6 +831,17 @@ Call ${handleDialog(this.#config.resolved).name} to handle it before continuing.
             else {
                 response.push(insightOutput.output);
                 structuredContent.traceInsight = insightOutput.output;
+            }
+        }
+        if (data.traceCustomTrack) {
+            const customTrackOutput = getCustomTrackOutput(data.traceCustomTrack.trace, data.traceCustomTrack.options, this.#deviceScope);
+            if ('error' in customTrackOutput) {
+                response.push(customTrackOutput.error);
+                structuredContent.error = customTrackOutput.error;
+            }
+            else {
+                response.push(customTrackOutput.output);
+                structuredContent.traceCustomTrack = customTrackOutput.output;
             }
         }
         if (data.lighthouseResult) {

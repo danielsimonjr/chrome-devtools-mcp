@@ -1,8 +1,6 @@
-/**
- * @license
- * Copyright 2025 Google LLC
- * SPDX-License-Identifier: Apache-2.0
- */
+// Copyright 2025 The Chromium Authors
+// Use of this source code is governed by a BSD-style license that can be
+// found in the LICENSE file.
 import { DevTools } from '../third_party/browser.js';
 import { logger } from '../utils/logger.js';
 import { parseTraceEventsFromBuffer } from './ChunkedTraceParser.js';
@@ -128,5 +126,36 @@ export function getInsightOutput(result, insightSetId, insightName, deviceScope)
     }
     const formatter = new DevTools.PerformanceInsightFormatter(DevTools.AgentFocus.fromParsedTrace(result.parsedTrace), matchingInsight, deviceScope);
     return { output: formatter.formatInsight() };
+}
+const DEFAULT_CUSTOM_TRACK_PAGE_SIZE = 50;
+/**
+ * Formats a custom extensibility track from a parsed trace within clamped time bounds.
+ *
+ * @param result The parsed trace result containing extension track data.
+ * @param options Track filter, time bounds, and pagination options.
+ * @param deviceScope Optional CrUX device scope passed to the trace formatter.
+ * @returns An object containing the formatted track Markdown output or an error message.
+ */
+export function getCustomTrackOutput(result, options, deviceScope) {
+    const traceBounds = result.parsedTrace.data.Meta.traceBounds;
+    const clampedMin = Math.round(Math.max(options.min ?? traceBounds.min, traceBounds.min));
+    const clampedMax = Math.round(Math.min(options.max ?? traceBounds.max, traceBounds.max));
+    if (clampedMin > clampedMax) {
+        return {
+            error: `Invalid time bounds. Bounds must be absolute trace-clock microseconds overlapping Trace bounds: {min: ${traceBounds.min}µs, max: ${traceBounds.max}µs}.`,
+        };
+    }
+    const bounds = DevTools.TraceEngine.Helpers.Timing.traceWindowFromMicroSeconds(DevTools.TraceEngine.Types.Timing.Micro(clampedMin), DevTools.TraceEngine.Types.Timing.Micro(clampedMax));
+    const pageSize = options.pageSize ?? DEFAULT_CUSTOM_TRACK_PAGE_SIZE;
+    const pageIdx = options.pageIdx ?? 0;
+    const focus = DevTools.AgentFocus.fromParsedTrace(result.parsedTrace);
+    const formatter = new DevTools.PerformanceTraceFormatter(focus, deviceScope);
+    return formatter.formatExtensionTrackSummary(bounds, {
+        trackGroup: options.trackGroup,
+        trackName: options.trackName,
+        offset: pageIdx * pageSize,
+        limit: pageSize,
+        includeEventKey: false,
+    });
 }
 //# sourceMappingURL=PerformanceTrace.js.map
