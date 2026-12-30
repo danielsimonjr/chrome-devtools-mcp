@@ -1,34 +1,5 @@
 This repository contains an MCP server and CLI for Chrome DevTools.
 
-# Fork notes
-
-This fork tracks upstream. It changes the Claude Code manifests under `.claude-plugin/`
-to launch a bundled runtime with `node`, and it commits that runtime in `plugin/`. The
-sync workflow merges upstream tags into a `sync/<version>` branch. Keep fork changes out of `CHANGELOG.md`, because
-release-please generates that file upstream and a fork entry conflicts on every
-sync. The fork changelog is `.fork/CHANGELOG.md`. This section sits at the top of
-the file, away from the end where upstream appends, so a sync merge does not
-conflict on it.
-
-## Page-ID routing is ON, which is upstream's default
-
-Upstream 1.8.0 routes page-scoped tools by an explicit `pageId`, and makes that
-parameter required. A tool now acts on `getPageById(pageId)` instead of on
-`getSelectedMcpPage()`.
-
-Keep this default. The old behaviour reads an implicit "currently selected page",
-which is shared state. When two agent sessions drive one browser, a `select_page`
-in one session silently changes the target of a `click` in the other. Explicit
-routing removes that failure.
-
-A caller that omits `pageId` gets `-32602 Input validation error`. This costs
-nothing in practice, because callers read the schema at connect time. Only a
-session that already holds the 1.7.0 schema is affected, and a restart clears it.
-
-`--no-page-id-routing` restores the 1.7.0 contract. Use it only to bridge a
-running session. One difference has no flag: `upload_file` replaced `filePath`
-with `filePaths`.
-
 # Instructions
 
 - Use only scripts from `package.json` to run commands.

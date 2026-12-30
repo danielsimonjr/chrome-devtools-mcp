@@ -18,8 +18,6 @@ Verify it with `git diff --name-status <last merged tag> HEAD -- . ':!plugin' ':
 | `.github/workflows/sync-upstream.yml`     | The upstream sync job.                                                        |
 | `.github/workflows/fork-bundle-check.yml` | The fork's own CI gate.                                                       |
 | other files in `.github/workflows/`       | Upstream workflows, kept as the fork has them. They are disabled in the fork. |
-| `AGENTS.md`                               | Fork notes. They sit at the top, away from the end where upstream appends.    |
-| `eslint.config.js`                        | One ignore line for `.fork/`.                                                 |
 
 `package.json`, `package-lock.json`, `src/version.ts`, `.gitignore` and `CHANGELOG.md`
 are identical to upstream. The fork never edits a file that upstream's release tooling
@@ -103,12 +101,15 @@ the merge only has to leave valid JSON.
 **Why the merge stays open.** `.github/workflows` must return to the fork's state even when git
 merged it without a conflict. That needs the merge uncommitted.
 
-**Residual conflicts.** Two small fork edits live in upstream-owned files: the `AGENTS.md` top
-section and one `eslint.config.js` line. They conflict only when upstream edits the lines next to
-them. The run then fails and names the file. Resolve it by hand and keep the fork lines.
+Keep fork notes in this directory. Upstream rewrote `AGENTS.md` and removed `eslint.config.js` in 1.17.0.
+A local change to either file causes a merge conflict. The resolver stops on each conflict outside the policy.
 
-Keep every other fork note out of upstream-owned files. A note in `CONTRIBUTING.md` conflicted on
-every run when upstream rewrote the section around it (1.16.0). Put a new note in this directory.
+### Page routing
+
+Keep the upstream default for page routing. Each page tool requires an explicit `pageId`.
+Two sessions can use the same browser without changing each other's target page.
+A missing ID produces an input validation error. Use `--no-page-id-routing` only for a session with the old schema.
+The `upload_file` tool takes `filePaths` in either mode.
 
 ### Run a sync by hand
 

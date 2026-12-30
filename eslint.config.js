@@ -51,8 +51,6 @@ export default defineConfig([
     'tests/tools/fixtures/',
     'tests/fixtures/',
     'src/third_party/lighthouse-devtools-mcp-bundle.js',
-    // Fork-only scripts, outside the TypeScript project.
-    '.fork/',
   ]),
   {
     name: 'JavaScript files',
